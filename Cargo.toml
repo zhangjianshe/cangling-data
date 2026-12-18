@@ -1,0 +1,42 @@
+[package]
+name = "cangling-data"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["satway"]
+description = "GPU-accelerated multi-source satellite & geospatial data preprocessing engine (Gaofen L1A & extensible formats: RPC+DEM orthorectification, auto-coregistration, pan-sharpening, radiometric enhancement, batch & distributed worker)"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+chrono = { version = "0.4", features = ["clock", "serde", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1.0"
+zip = { version = "2.4", default-features = false, features = ["flate2", "deflate-flate2", "deflate64"] }
+gdal = { git = "https://github.com/georust/gdal.git", rev = "c0a6266b987a2c2d44aea9956c2cae1ed71445cf" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+pollster = "1.0.1"
+rayon = "1.12.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+roxmltree = "0.20.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4.46"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+wgpu = "30.0.1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
