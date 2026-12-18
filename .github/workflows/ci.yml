@@ -80,6 +80,7 @@ jobs:
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v5
         with:
+          pattern: cangling-data-*
           path: artifacts
       - name: Layout binaries for TARGETARCH
         run: |
