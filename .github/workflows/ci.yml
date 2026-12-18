@@ -111,18 +111,21 @@ jobs:
           cache-from: type=gha,scope=cangling-data-image
           cache-to: type=gha,mode=max,scope=cangling-data-image
       - name: Set up Python for release webhook
-        if: vars.RELEASE_WEBHOOK_URL != ''
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Test webhook client
-        if: vars.RELEASE_WEBHOOK_URL != ''
         run: python scripts/test-release-via-webhook.py
       - name: Publish images through the internal webhook
-        if: vars.RELEASE_WEBHOOK_URL != ''
         env:
-          RELEASE_WEBHOOK_URL: ${{ vars.RELEASE_WEBHOOK_URL }}
+          RELEASE_WEBHOOK_URL: ${{ vars.RELEASE_WEBHOOK_URL || secrets.RELEASE_WEBHOOK_URL }}
           RELEASE_WEBHOOK_SECRET: ${{ secrets.RELEASE_WEBHOOK_SECRET }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           IMAGE_DIGEST: ${{ steps.publish_image.outputs.digest }}
-        run: python scripts/release-via-webhook.py --project cangling-data --version "$RELEASE_VERSION" --digest "$IMAGE_DIGEST"
+        shell: bash
+        run: |
+          if [[ -z "${RELEASE_WEBHOOK_URL:-}" || -z "${RELEASE_WEBHOOK_SECRET:-}" ]]; then
+            echo "RELEASE_WEBHOOK_URL or RELEASE_WEBHOOK_SECRET not configured; skipping internal webhook publish."
+            exit 0
+          fi
+          python scripts/release-via-webhook.py --project cangling-data --version "$RELEASE_VERSION" --digest "$IMAGE_DIGEST"

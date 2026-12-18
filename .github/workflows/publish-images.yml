@@ -45,7 +45,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_ARCH: ${{ inputs.arch }}
           ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
-          RELEASE_WEBHOOK_URL: ${{ vars.RELEASE_WEBHOOK_URL }}
+          RELEASE_WEBHOOK_URL: ${{ vars.RELEASE_WEBHOOK_URL || secrets.RELEASE_WEBHOOK_URL }}
           RELEASE_WEBHOOK_SECRET: ${{ secrets.RELEASE_WEBHOOK_SECRET }}
         shell: bash
         run: |
