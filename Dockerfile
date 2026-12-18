@@ -47,6 +47,9 @@ FROM scratch AS export
 COPY --from=builder /usr/local/bin/cangling-data /cangling-data
 
 FROM ${GDAL_BASE_IMAGE} AS runtime
+ARG APP_VERSION=dev
+LABEL org.opencontainers.image.title="cangling-data" \
+      org.opencontainers.image.version="${APP_VERSION}"
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -5,6 +5,10 @@
 ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37
 FROM ${GDAL_BASE_IMAGE}
 
+ARG APP_VERSION=dev
+LABEL org.opencontainers.image.title="cangling-data" \
+      org.opencontainers.image.version="${APP_VERSION}"
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

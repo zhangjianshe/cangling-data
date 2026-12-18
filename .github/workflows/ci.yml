@@ -104,6 +104,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             GDAL_BASE_IMAGE=${{ env.GDAL_BASE_IMAGE }}
+            APP_VERSION=${{ steps.meta.outputs.version }}
           tags: |
             ${{ env.HARBOR_IMAGE }}:latest
             ${{ env.HARBOR_IMAGE }}:${{ steps.meta.outputs.version }}
