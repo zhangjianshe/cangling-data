@@ -66,7 +66,7 @@ def submit_and_wait(base, secret, payload, timeout=3600, poll=5, submit_only=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--project', required=True, choices=['cangling-broker', 'cangling-map', 'cangling-tile'])
+    parser.add_argument('--project', required=True, choices=['cangling-broker', 'cangling-data', 'cangling-map', 'cangling-tile'])
     parser.add_argument('--version', required=True)
     parser.add_argument('--digest', required=True)
     parser.add_argument('--arch', action='append', choices=['amd64', 'arm64'])
