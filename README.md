@@ -69,6 +69,20 @@ cangling-data
 | `GF_JSON_PROGRESS` | `--json-progress` | `false` |
 | `GF_LOG_LEVEL` | `--log-level` | 日志级别（兼容 `RUST_LOG`） |
 
+### K3s / 工作流引擎 `cangling-broker` 进度上报环境变量
+
+当在 K3s 中以一次性容器任务启动 `cangling-data` 时，只要注入以下环境变量，程序会自动通过 gRPC（`dispatcher.v1.MessageQueue/AcceptMessages`）连接 `cangling-broker`，按与 `cangling-ai` / `ImageBotEngine` 一致的格式实时上报 `node_begin`、`step_begin`、`step_progress`、`node_progress`、`step_end`、`output`、`node_end` 进度事件；未配置时自动静默跳过、零额外开销：
+
+| 环境变量 | 兼容别名 | 说明 |
+| --- | --- | --- |
+| `CL_BROKER_ADDR` | `KAFKA_SERVER_IP_PORT`、`CL_BROKER_URL` | `cangling-broker` gRPC 地址（如 `cangling-broker:7500`） |
+| `CL_BROKER_TOPIC` | `KAFKA_TOPIC` | 进度上报目标 Topic（与地址同时非空时自动启用） |
+| `CL_BROKER_TASK_ID` | `KAFKA_TASK_ID` | 当前工作流任务 ID |
+| `CL_BROKER_AUTH_TOKEN` | `CANGLING_BROKER_TOKEN` | 可选，gRPC Bearer 鉴权 Token |
+| `CL_BROKER_CLIENT_HOST` | `HOSTNAME` | 可选，客户端主机名标识 |
+| `CL_BROKER_NODE_TITLE` | `NODE_TITLE` | 可选，节点显示名称（默认「苍灵空间数据预处理」） |
+| `NODE_OUTPUT` | — | 可选，任务结束时将输出变量同步写入 `<NODE_OUTPUT>/output.json` |
+
 ## Docker 与 GitHub Actions 自动构建（amd64 + arm64）
 
 - 底座镜像复用多架构 `harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37`（`linux/amd64` + `linux/arm64`），同时内置 Vulkan GPU 运行时与多核 CPU 自动兜底。

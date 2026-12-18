@@ -1,5 +1,6 @@
 pub mod accuracy_report;
 pub mod batch;
+pub mod broker_reporter;
 pub mod cog_writer;
 pub mod coregister;
 pub mod cpu_kernel;

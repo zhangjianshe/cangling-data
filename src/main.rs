@@ -6,6 +6,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use cangling_data::batch::{BatchOptions, resolve_batch_inputs, run_batch_pipeline};
+use cangling_data::broker_reporter::BrokerReporter;
 use cangling_data::gpu::list_gpu_adapters;
 use cangling_data::kernel_types::{CogCompression, ComputeDevicePreference, PanSharpenMode};
 use cangling_data::package::DiscoveredScene;
@@ -452,7 +453,9 @@ async fn main() -> Result<()> {
                 quicklook_max_dim: 1024,
             };
 
+            let reporter = BrokerReporter::from_env();
             let emit_progress = |ev: cangling_data::pipeline::ProgressEvent| {
+                reporter.report_progress(&ev);
                 if json_progress && let Ok(line) = serde_json::to_string(&ev) {
                     let mut out = io::stdout().lock();
                     let _ = writeln!(out, "{line}");
@@ -460,8 +463,19 @@ async fn main() -> Result<()> {
                 }
             };
 
-            if let Some(batch_scenes) = resolve_batch_inputs(&cfg.input_path)? {
-                let batch_report = run_batch_pipeline(
+            let batch_opt = match resolve_batch_inputs(&cfg.input_path) {
+                Ok(v) => v,
+                Err(err) => {
+                    reporter.node_begin(None, 7);
+                    reporter.node_end(false, &format!("{err:#}"));
+                    reporter.flush().await;
+                    return Err(err);
+                }
+            };
+
+            if let Some(batch_scenes) = batch_opt {
+                reporter.node_begin(None, 7);
+                match run_batch_pipeline(
                     &cfg,
                     &batch_scenes,
                     BatchOptions {
@@ -469,22 +483,157 @@ async fn main() -> Result<()> {
                         fail_fast,
                     },
                     emit_progress,
-                )?;
-                if !json_progress {
-                    println!("{}", serde_json::to_string_pretty(&batch_report)?);
-                }
-                if batch_report.failed > 0 {
-                    bail!(
-                        "batch completed with {} failed scene(s) out of {} (see batch_report.json / batch_report.md)",
-                        batch_report.failed,
-                        batch_report.total_scenes
-                    );
+                ) {
+                    Ok(batch_report) => {
+                        let out_root = cfg.output_dir.display().to_string();
+                        reporter.write_outputs(vec![
+                            ("mode".to_string(), serde_json::json!("batch")),
+                            ("output_dir".to_string(), serde_json::json!(out_root)),
+                            (
+                                "batch_report".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir.join("batch_report.md").display().to_string()
+                                ),
+                            ),
+                            (
+                                "batch_report_json".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir
+                                        .join("batch_report.json")
+                                        .display()
+                                        .to_string()
+                                ),
+                            ),
+                            (
+                                "total_scenes".to_string(),
+                                serde_json::json!(batch_report.total_scenes),
+                            ),
+                            (
+                                "succeeded".to_string(),
+                                serde_json::json!(batch_report.succeeded),
+                            ),
+                            (
+                                "skipped".to_string(),
+                                serde_json::json!(batch_report.skipped),
+                            ),
+                            ("failed".to_string(), serde_json::json!(batch_report.failed)),
+                        ]);
+                        let summary = format!(
+                            "Batch completed: {}/{} succeeded, {} skipped, {} failed",
+                            batch_report.succeeded,
+                            batch_report.total_scenes,
+                            batch_report.skipped,
+                            batch_report.failed
+                        );
+                        let ok = batch_report.failed == 0;
+                        reporter.node_end(ok, &summary);
+                        reporter.flush().await;
+
+                        if !json_progress {
+                            println!("{}", serde_json::to_string_pretty(&batch_report)?);
+                        }
+                        if !ok {
+                            bail!(
+                                "batch completed with {} failed scene(s) out of {} (see batch_report.json / batch_report.md)",
+                                batch_report.failed,
+                                batch_report.total_scenes
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        reporter.node_end(false, &format!("{err:#}"));
+                        reporter.flush().await;
+                        return Err(err);
+                    }
                 }
             } else {
-                let report = run_preprocess_pipeline(&cfg, emit_progress)?;
+                reporter.node_begin(None, 7);
+                match run_preprocess_pipeline(&cfg, emit_progress) {
+                    Ok(report) => {
+                        let mut outs = vec![
+                            ("mode".to_string(), serde_json::json!("single")),
+                            ("scene_id".to_string(), serde_json::json!(report.scene_id)),
+                            (
+                                "output_dir".to_string(),
+                                serde_json::json!(cfg.output_dir.display().to_string()),
+                            ),
+                            (
+                                "target_crs".to_string(),
+                                serde_json::json!(report.target_crs),
+                            ),
+                            (
+                                "analytic_cog".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir
+                                        .join("analytic_cog.tif")
+                                        .display()
+                                        .to_string()
+                                ),
+                            ),
+                            (
+                                "quicklook".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir.join("quicklook.webp").display().to_string()
+                                ),
+                            ),
+                            (
+                                "accuracy_report".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir
+                                        .join("accuracy_report.md")
+                                        .display()
+                                        .to_string()
+                                ),
+                            ),
+                            (
+                                "accuracy_report_json".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir
+                                        .join("accuracy_report.json")
+                                        .display()
+                                        .to_string()
+                                ),
+                            ),
+                            (
+                                "stac_item".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir.join("stac_item.json").display().to_string()
+                                ),
+                            ),
+                            (
+                                "accuracy_grade".to_string(),
+                                serde_json::json!(
+                                    report.accuracy_report.reference_imagery.accuracy_grade
+                                ),
+                            ),
+                        ];
+                        if cfg.emit_visual_cog {
+                            outs.push((
+                                "visual_cog".to_string(),
+                                serde_json::json!(
+                                    cfg.output_dir.join("visual_cog.tif").display().to_string()
+                                ),
+                            ));
+                        }
+                        reporter.write_outputs(outs);
+                        reporter.node_end(
+                            true,
+                            &format!(
+                                "Completed {} ({}) in {} ms",
+                                report.scene_id, report.target_crs, report.timings_ms.total_ms
+                            ),
+                        );
+                        reporter.flush().await;
 
-                if !json_progress {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                        if !json_progress {
+                            println!("{}", serde_json::to_string_pretty(&report)?);
+                        }
+                    }
+                    Err(err) => {
+                        reporter.node_end(false, &format!("{err:#}"));
+                        reporter.flush().await;
+                        return Err(err);
+                    }
                 }
             }
         }

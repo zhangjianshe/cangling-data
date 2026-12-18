@@ -17,6 +17,7 @@ zip = { version = "2.4", default-features = false, features = ["flate2", "deflat
 gdal = { git = "https://github.com/georust/gdal.git", rev = "c0a6266b987a2c2d44aea9956c2cae1ed71445cf" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 pollster = "1.0.1"
+prost = "0.13"
 rayon = "1.12.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 roxmltree = "0.20.0"
@@ -27,6 +28,8 @@ tar = "0.4.46"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+tonic = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v4"] }
