@@ -57,9 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libvulkan1 \
     mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --home-dir /app --create-home app \
-    && mkdir -p /app/work /data \
-    && chown -R app:app /app /data
+    && mkdir -p /app/work /data
 
 COPY --from=builder /usr/local/bin/cangling-data /usr/local/bin/cangling-data
 
@@ -67,7 +65,7 @@ ENV GF_WORKER_DIR=/app/work \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 
-USER app
+USER root
 WORKDIR /app
 VOLUME ["/data", "/app/work"]
 

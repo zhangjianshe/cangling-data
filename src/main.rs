@@ -5,13 +5,16 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
-use cangling_data::batch::{BatchOptions, resolve_batch_inputs, run_batch_pipeline};
+use cangling_data::batch::{
+    BatchOptions, resolve_batch_inputs, run_batch_pipeline_with_remote_existing,
+};
 use cangling_data::broker_reporter::BrokerReporter;
 use cangling_data::gpu::list_gpu_adapters;
 use cangling_data::kernel_types::{CogCompression, ComputeDevicePreference, PanSharpenMode};
 use cangling_data::package::DiscoveredScene;
-use cangling_data::pipeline::{PreprocessConfig, run_preprocess_pipeline};
+use cangling_data::pipeline::{PreprocessConfig, ProgressEvent, run_preprocess_pipeline};
 use cangling_data::radiometric::RadiometricMode;
+use cangling_data::s3::{S3Client, S3Uri, is_s3_uri};
 use cangling_data::sample_gen::generate_synthetic_gf2_bundle;
 use cangling_data::worker::{WorkerConfig, default_worker_id, run_worker_daemon};
 
@@ -45,9 +48,9 @@ enum Commands {
 
     /// Inspect a raw Gaofen scene directory or `.tar.gz` / `.zip` package without running pixel processing
     Probe {
-        /// Input scene directory or `.tar.gz` / `.tgz` / `.tar` / `.zip` package
+        /// Input scene directory, `.tar.gz` / `.tgz` / `.tar` / `.zip` package, or `s3://<bucket>/<key>`
         #[arg(short, long, env = "GF_INPUT")]
-        input: PathBuf,
+        input: String,
     },
 
     /// Generate a realistic synthetic GF-2 PMS L1A `.tar.gz` scene + SRTM DEM + reference DOM for testing/benchmarking
@@ -59,21 +62,21 @@ enum Commands {
 
     /// Preprocess a single Gaofen L1A scene OR batch-process all `.tar.gz`/`.tgz`/`.tar`/`.zip` archives and scene subdirectories under a folder
     Run {
-        /// Input raw L1A scene (directory or `.tar.gz`/`.tgz`/`.tar`/`.zip`) OR a batch folder containing multiple scenes/archives
+        /// Input raw L1A scene (local path or `s3://<bucket>/<key>`) OR a batch folder / S3 prefix
         #[arg(short, long, env = "GF_INPUT")]
-        input: PathBuf,
+        input: String,
 
-        /// Output directory (single scene writes files directly; batch mode writes `<output-dir>/<scene>/` + `batch_report.{json,md}`)
+        /// Output directory (local path or `s3://<bucket>/<prefix>`)
         #[arg(short, long, env = "GF_OUTPUT_DIR")]
-        output_dir: PathBuf,
+        output_dir: String,
 
-        /// Optional DEM GeoTIFF (e.g. SRTM 30m / Copernicus DEM) for terrain orthorectification
+        /// Optional DEM GeoTIFF (local path or `s3://<bucket>/<key>`) for terrain orthorectification
         #[arg(long, env = "GF_DEFAULT_DEM")]
-        dem: Option<PathBuf>,
+        dem: Option<String>,
 
-        /// Optional georeferenced reference orthophoto GeoTIFF (DOM / Sentinel-2) for automatic sub-pixel RPC position calibration
+        /// Optional georeferenced reference orthophoto GeoTIFF (local path or `s3://<bucket>/<key>`) for sub-pixel RPC calibration
         #[arg(long, env = "GF_DEFAULT_REF_RASTER")]
-        ref_raster: Option<PathBuf>,
+        ref_raster: Option<String>,
 
         /// Compute backend preference (`auto` prefers discrete GPU and falls back to multi-core CPU)
         #[arg(
@@ -283,15 +286,13 @@ fn build_command_from_env(explicit_mode: Option<&str>) -> Result<Option<Commands
                 bail!("GF_MODE=run requires GF_OUTPUT_DIR (or --output-dir)");
             };
             Ok(Some(Commands::Run {
-                input: PathBuf::from(inp),
-                output_dir: PathBuf::from(out),
-                dem: first_non_empty_env(&["GF_DEFAULT_DEM", "CANGLING_GF_DEFAULT_DEM"])
-                    .map(PathBuf::from),
+                input: inp,
+                output_dir: out,
+                dem: first_non_empty_env(&["GF_DEFAULT_DEM", "CANGLING_GF_DEFAULT_DEM"]),
                 ref_raster: first_non_empty_env(&[
                     "GF_DEFAULT_REF_RASTER",
                     "CANGLING_GF_DEFAULT_REF_RASTER",
-                ])
-                .map(PathBuf::from),
+                ]),
                 device: parse_env_enum(
                     &["GF_COMPUTE_DEVICE", "CANGLING_GF_DEVICE"],
                     ComputeDevicePreference::Auto,
@@ -328,9 +329,7 @@ fn build_command_from_env(explicit_mode: Option<&str>) -> Result<Option<Commands
             let Some(inp) = input_env else {
                 bail!("GF_MODE=probe requires GF_INPUT (or --input)");
             };
-            Ok(Some(Commands::Probe {
-                input: PathBuf::from(inp),
-            }))
+            Ok(Some(Commands::Probe { input: inp }))
         }
         "gen-sample" => {
             let Some(out) = output_env else {
@@ -406,7 +405,18 @@ async fn main() -> Result<()> {
         }
 
         Commands::Probe { input } => {
-            let scene = DiscoveredScene::open(&input)?;
+            let _s3_tmp;
+            let local_input = if is_s3_uri(&input) {
+                let s3 = S3Client::from_env()?;
+                let tmp = tempfile::tempdir()?;
+                let staged = s3.stage_input(&input, tmp.path()).await?;
+                _s3_tmp = Some(tmp);
+                staged
+            } else {
+                _s3_tmp = None;
+                PathBuf::from(&input)
+            };
+            let scene = DiscoveredScene::open(&local_input)?;
             let report = scene.probe_report()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -433,28 +443,14 @@ async fn main() -> Result<()> {
             fail_fast,
             json_progress,
         } => {
-            let cfg = PreprocessConfig {
-                input_path: input,
-                output_dir,
-                dem_path: dem.or_else(|| {
-                    first_non_empty_env(&["CANGLING_GF_DEFAULT_DEM"]).map(PathBuf::from)
-                }),
-                ref_raster_path: ref_raster.or_else(|| {
-                    first_non_empty_env(&["CANGLING_GF_DEFAULT_REF_RASTER"]).map(PathBuf::from)
-                }),
-                device,
-                pan_sharpen,
-                radiometric,
-                cog_compression: cog_compress,
-                target_crs,
-                target_gsd_m: target_gsd,
-                tile_size,
-                emit_visual_cog: !no_visual_cog,
-                quicklook_max_dim: 1024,
-            };
+            let raw_dem = dem.or_else(|| first_non_empty_env(&["CANGLING_GF_DEFAULT_DEM"]));
+            let raw_ref =
+                ref_raster.or_else(|| first_non_empty_env(&["CANGLING_GF_DEFAULT_REF_RASTER"]));
 
             let reporter = BrokerReporter::from_env();
-            let emit_progress = |ev: cangling_data::pipeline::ProgressEvent| {
+            reporter.node_begin(None, 7);
+
+            let emit_progress = |ev: ProgressEvent| {
                 reporter.report_progress(&ev);
                 if json_progress && let Ok(line) = serde_json::to_string(&ev) {
                     let mut out = io::stdout().lock();
@@ -463,179 +459,297 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let batch_opt = match resolve_batch_inputs(&cfg.input_path) {
-                Ok(v) => v,
-                Err(err) => {
-                    reporter.node_begin(None, 7);
-                    reporter.node_end(false, &format!("{err:#}"));
-                    reporter.flush().await;
-                    return Err(err);
-                }
-            };
+            let run_res: Result<()> = async {
+                let needs_s3 = is_s3_uri(&input)
+                    || is_s3_uri(&output_dir)
+                    || raw_dem.as_deref().is_some_and(is_s3_uri)
+                    || raw_ref.as_deref().is_some_and(is_s3_uri);
 
-            if let Some(batch_scenes) = batch_opt {
-                reporter.node_begin(None, 7);
-                match run_batch_pipeline(
-                    &cfg,
-                    &batch_scenes,
-                    BatchOptions {
-                        skip_existing,
-                        fail_fast,
-                    },
-                    emit_progress,
-                ) {
-                    Ok(batch_report) => {
-                        let out_root = cfg.output_dir.display().to_string();
-                        reporter.write_outputs(vec![
-                            ("mode".to_string(), serde_json::json!("batch")),
-                            ("output_dir".to_string(), serde_json::json!(out_root)),
-                            (
-                                "batch_report".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir.join("batch_report.md").display().to_string()
-                                ),
-                            ),
-                            (
-                                "batch_report_json".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir
-                                        .join("batch_report.json")
-                                        .display()
-                                        .to_string()
-                                ),
-                            ),
-                            (
-                                "total_scenes".to_string(),
-                                serde_json::json!(batch_report.total_scenes),
-                            ),
-                            (
-                                "succeeded".to_string(),
-                                serde_json::json!(batch_report.succeeded),
-                            ),
-                            (
-                                "skipped".to_string(),
-                                serde_json::json!(batch_report.skipped),
-                            ),
-                            ("failed".to_string(), serde_json::json!(batch_report.failed)),
-                        ]);
-                        let summary = format!(
-                            "Batch completed: {}/{} succeeded, {} skipped, {} failed",
-                            batch_report.succeeded,
-                            batch_report.total_scenes,
-                            batch_report.skipped,
-                            batch_report.failed
+                let s3_client = if needs_s3 {
+                    Some(S3Client::from_env()?)
+                } else {
+                    None
+                };
+                let s3_staging = if needs_s3 {
+                    Some(tempfile::tempdir()?)
+                } else {
+                    None
+                };
+
+                let local_input = if is_s3_uri(&input) {
+                    let s3 = s3_client.as_ref().expect("s3 client");
+                    let tmp = s3_staging.as_ref().expect("s3 staging");
+                    emit_progress(ProgressEvent {
+                        event: "progress",
+                        stage: "s3_stage_input",
+                        percent: 1.0,
+                        message: format!("Downloading S3 input {input}"),
+                    });
+                    let in_root = tmp.path().join("in");
+                    std::fs::create_dir_all(&in_root)?;
+                    s3.stage_input(&input, &in_root).await?
+                } else {
+                    PathBuf::from(&input)
+                };
+
+                let local_dem = match raw_dem.as_deref() {
+                    Some(d) if is_s3_uri(d) => {
+                        let s3 = s3_client.as_ref().expect("s3 client");
+                        let tmp = s3_staging.as_ref().expect("s3 staging");
+                        emit_progress(ProgressEvent {
+                            event: "progress",
+                            stage: "s3_stage_input",
+                            percent: 3.0,
+                            message: format!("Downloading S3 DEM {d}"),
+                        });
+                        let dem_root = tmp.path().join("dem");
+                        std::fs::create_dir_all(&dem_root)?;
+                        Some(s3.stage_input(d, &dem_root).await?)
+                    }
+                    Some(d) => Some(PathBuf::from(d)),
+                    None => None,
+                };
+
+                let local_ref = match raw_ref.as_deref() {
+                    Some(r) if is_s3_uri(r) => {
+                        let s3 = s3_client.as_ref().expect("s3 client");
+                        let tmp = s3_staging.as_ref().expect("s3 staging");
+                        emit_progress(ProgressEvent {
+                            event: "progress",
+                            stage: "s3_stage_input",
+                            percent: 4.0,
+                            message: format!("Downloading S3 reference raster {r}"),
+                        });
+                        let ref_root = tmp.path().join("ref");
+                        std::fs::create_dir_all(&ref_root)?;
+                        Some(s3.stage_input(r, &ref_root).await?)
+                    }
+                    Some(r) => Some(PathBuf::from(r)),
+                    None => None,
+                };
+
+                let (local_output_dir, s3_output_uri): (PathBuf, Option<S3Uri>) =
+                    if is_s3_uri(&output_dir) {
+                        let s3 = s3_client.as_ref().expect("s3 client");
+                        let tmp = s3_staging.as_ref().expect("s3 staging");
+                        let parsed = s3.parse_uri(&output_dir)?;
+                        let out_staging = tmp.path().join("out");
+                        std::fs::create_dir_all(&out_staging)?;
+                        (out_staging, Some(parsed))
+                    } else {
+                        (PathBuf::from(&output_dir), None)
+                    };
+
+                let cfg = PreprocessConfig {
+                    input_path: local_input,
+                    output_dir: local_output_dir,
+                    dem_path: local_dem,
+                    ref_raster_path: local_ref,
+                    device,
+                    pan_sharpen,
+                    radiometric,
+                    cog_compression: cog_compress,
+                    target_crs,
+                    target_gsd_m: target_gsd,
+                    tile_size,
+                    emit_visual_cog: !no_visual_cog,
+                    quicklook_max_dim: 1024,
+                };
+
+                let format_out_root = || -> String {
+                    match &s3_output_uri {
+                        Some(u) => u.to_uri(),
+                        None => cfg.output_dir.display().to_string(),
+                    }
+                };
+                let format_out_file = |rel: &str| -> Result<String> {
+                    match &s3_output_uri {
+                        Some(u) => u.join_uri(rel),
+                        None => Ok(cfg.output_dir.join(rel).display().to_string()),
+                    }
+                };
+
+                let batch_opt = resolve_batch_inputs(&cfg.input_path)?;
+
+                if let Some(batch_scenes) = batch_opt {
+                    let remote_existing = match (&s3_client, &s3_output_uri) {
+                        (Some(s3), Some(dest)) if skip_existing => {
+                            s3.find_completed_batch_scenes(dest).await?
+                        }
+                        _ => std::collections::HashSet::new(),
+                    };
+
+                    let batch_report = run_batch_pipeline_with_remote_existing(
+                        &cfg,
+                        &batch_scenes,
+                        BatchOptions {
+                            skip_existing,
+                            fail_fast,
+                        },
+                        &remote_existing,
+                        emit_progress,
+                    )?;
+
+                    if let (Some(s3), Some(dest)) = (&s3_client, &s3_output_uri) {
+                        emit_progress(ProgressEvent {
+                            event: "progress",
+                            stage: "s3_upload_output",
+                            percent: 97.0,
+                            message: format!("Uploading batch outputs to {}", dest.to_uri()),
+                        });
+                        s3.upload_directory(&cfg.output_dir, dest, |done, total, uri| {
+                            let pct = 97.0 + (done as f32 / total.max(1) as f32) * 3.0;
+                            emit_progress(ProgressEvent {
+                                event: "progress",
+                                stage: "s3_upload_output",
+                                percent: pct.min(100.0),
+                                message: format!("Uploaded [{done}/{total}] {uri}"),
+                            });
+                        })
+                        .await?;
+                    }
+
+                    reporter.write_outputs(vec![
+                        ("mode".to_string(), serde_json::json!("batch")),
+                        (
+                            "output_dir".to_string(),
+                            serde_json::json!(format_out_root()),
+                        ),
+                        (
+                            "batch_report".to_string(),
+                            serde_json::json!(format_out_file("batch_report.md")?),
+                        ),
+                        (
+                            "batch_report_json".to_string(),
+                            serde_json::json!(format_out_file("batch_report.json")?),
+                        ),
+                        (
+                            "total_scenes".to_string(),
+                            serde_json::json!(batch_report.total_scenes),
+                        ),
+                        (
+                            "succeeded".to_string(),
+                            serde_json::json!(batch_report.succeeded),
+                        ),
+                        (
+                            "skipped".to_string(),
+                            serde_json::json!(batch_report.skipped),
+                        ),
+                        ("failed".to_string(), serde_json::json!(batch_report.failed)),
+                    ]);
+
+                    let summary = format!(
+                        "Batch completed: {}/{} succeeded, {} skipped, {} failed",
+                        batch_report.succeeded,
+                        batch_report.total_scenes,
+                        batch_report.skipped,
+                        batch_report.failed
+                    );
+                    let ok = batch_report.failed == 0;
+                    reporter.node_end(ok, &summary);
+
+                    if !json_progress {
+                        println!("{}", serde_json::to_string_pretty(&batch_report)?);
+                    }
+                    if !ok {
+                        bail!(
+                            "batch completed with {} failed scene(s) out of {} (see batch_report.json / batch_report.md)",
+                            batch_report.failed,
+                            batch_report.total_scenes
                         );
-                        let ok = batch_report.failed == 0;
-                        reporter.node_end(ok, &summary);
-                        reporter.flush().await;
-
-                        if !json_progress {
-                            println!("{}", serde_json::to_string_pretty(&batch_report)?);
-                        }
-                        if !ok {
-                            bail!(
-                                "batch completed with {} failed scene(s) out of {} (see batch_report.json / batch_report.md)",
-                                batch_report.failed,
-                                batch_report.total_scenes
-                            );
-                        }
                     }
-                    Err(err) => {
-                        reporter.node_end(false, &format!("{err:#}"));
-                        reporter.flush().await;
-                        return Err(err);
+                } else {
+                    let report = run_preprocess_pipeline(&cfg, emit_progress)?;
+
+                    if let (Some(s3), Some(dest)) = (&s3_client, &s3_output_uri) {
+                        emit_progress(ProgressEvent {
+                            event: "progress",
+                            stage: "s3_upload_output",
+                            percent: 97.0,
+                            message: format!("Uploading outputs to {}", dest.to_uri()),
+                        });
+                        s3.upload_directory(&cfg.output_dir, dest, |done, total, uri| {
+                            let pct = 97.0 + (done as f32 / total.max(1) as f32) * 3.0;
+                            emit_progress(ProgressEvent {
+                                event: "progress",
+                                stage: "s3_upload_output",
+                                percent: pct.min(100.0),
+                                message: format!("Uploaded [{done}/{total}] {uri}"),
+                            });
+                        })
+                        .await?;
+                    }
+
+                    let mut outs = vec![
+                        ("mode".to_string(), serde_json::json!("single")),
+                        ("scene_id".to_string(), serde_json::json!(report.scene_id)),
+                        (
+                            "output_dir".to_string(),
+                            serde_json::json!(format_out_root()),
+                        ),
+                        (
+                            "target_crs".to_string(),
+                            serde_json::json!(report.target_crs),
+                        ),
+                        (
+                            "analytic_cog".to_string(),
+                            serde_json::json!(format_out_file("analytic_cog.tif")?),
+                        ),
+                        (
+                            "quicklook".to_string(),
+                            serde_json::json!(format_out_file("quicklook.webp")?),
+                        ),
+                        (
+                            "accuracy_report".to_string(),
+                            serde_json::json!(format_out_file("accuracy_report.md")?),
+                        ),
+                        (
+                            "accuracy_report_json".to_string(),
+                            serde_json::json!(format_out_file("accuracy_report.json")?),
+                        ),
+                        (
+                            "stac_item".to_string(),
+                            serde_json::json!(format_out_file("stac_item.json")?),
+                        ),
+                        (
+                            "accuracy_grade".to_string(),
+                            serde_json::json!(
+                                report.accuracy_report.reference_imagery.accuracy_grade
+                            ),
+                        ),
+                    ];
+                    if cfg.emit_visual_cog {
+                        outs.push((
+                            "visual_cog".to_string(),
+                            serde_json::json!(format_out_file("visual_cog.tif")?),
+                        ));
+                    }
+                    reporter.write_outputs(outs);
+                    reporter.node_end(
+                        true,
+                        &format!(
+                            "Completed {} ({}) in {} ms",
+                            report.scene_id, report.target_crs, report.timings_ms.total_ms
+                        ),
+                    );
+
+                    if !json_progress {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
                     }
                 }
-            } else {
-                reporter.node_begin(None, 7);
-                match run_preprocess_pipeline(&cfg, emit_progress) {
-                    Ok(report) => {
-                        let mut outs = vec![
-                            ("mode".to_string(), serde_json::json!("single")),
-                            ("scene_id".to_string(), serde_json::json!(report.scene_id)),
-                            (
-                                "output_dir".to_string(),
-                                serde_json::json!(cfg.output_dir.display().to_string()),
-                            ),
-                            (
-                                "target_crs".to_string(),
-                                serde_json::json!(report.target_crs),
-                            ),
-                            (
-                                "analytic_cog".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir
-                                        .join("analytic_cog.tif")
-                                        .display()
-                                        .to_string()
-                                ),
-                            ),
-                            (
-                                "quicklook".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir.join("quicklook.webp").display().to_string()
-                                ),
-                            ),
-                            (
-                                "accuracy_report".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir
-                                        .join("accuracy_report.md")
-                                        .display()
-                                        .to_string()
-                                ),
-                            ),
-                            (
-                                "accuracy_report_json".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir
-                                        .join("accuracy_report.json")
-                                        .display()
-                                        .to_string()
-                                ),
-                            ),
-                            (
-                                "stac_item".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir.join("stac_item.json").display().to_string()
-                                ),
-                            ),
-                            (
-                                "accuracy_grade".to_string(),
-                                serde_json::json!(
-                                    report.accuracy_report.reference_imagery.accuracy_grade
-                                ),
-                            ),
-                        ];
-                        if cfg.emit_visual_cog {
-                            outs.push((
-                                "visual_cog".to_string(),
-                                serde_json::json!(
-                                    cfg.output_dir.join("visual_cog.tif").display().to_string()
-                                ),
-                            ));
-                        }
-                        reporter.write_outputs(outs);
-                        reporter.node_end(
-                            true,
-                            &format!(
-                                "Completed {} ({}) in {} ms",
-                                report.scene_id, report.target_crs, report.timings_ms.total_ms
-                            ),
-                        );
-                        reporter.flush().await;
-
-                        if !json_progress {
-                            println!("{}", serde_json::to_string_pretty(&report)?);
-                        }
-                    }
-                    Err(err) => {
-                        reporter.node_end(false, &format!("{err:#}"));
-                        reporter.flush().await;
-                        return Err(err);
-                    }
-                }
+                Ok(())
             }
+            .await;
+
+            if let Err(err) = run_res {
+                // Only send failure node_end if not already emitted for partial batch failure
+                if !err.to_string().starts_with("batch completed with ") {
+                    reporter.node_end(false, &format!("{err:#}"));
+                }
+                reporter.flush().await;
+                return Err(err);
+            }
+            reporter.flush().await;
         }
 
         Commands::Worker {

@@ -285,6 +285,13 @@ where
             Some(ctx)
         }
         ComputeDevicePreference::Auto => match GpuPreprocessor::try_new() {
+            Ok(ctx) if ctx.adapter_summary.device_type == "Cpu" => {
+                info!(
+                    adapter = %ctx.adapter_summary.name,
+                    "Software Vulkan CPU adapter detected without hardware GPU; using native multi-core rayon CPU kernel"
+                );
+                None
+            }
             Ok(mut ctx) => {
                 ctx.upload_dem(&dem);
                 Some(ctx)

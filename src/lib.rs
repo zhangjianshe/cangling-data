@@ -11,6 +11,7 @@ pub mod package;
 pub mod pipeline;
 pub mod radiometric;
 pub mod rpc;
+pub mod s3;
 pub mod sample_gen;
 pub mod worker;
 pub mod xml_meta;

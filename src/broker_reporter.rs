@@ -543,6 +543,7 @@ fn first_non_empty_env(keys: &[&str]) -> Option<String> {
 
 fn map_stage_to_step(stage: &str) -> (u32, &'static str) {
     match stage {
+        "s3_stage_input" => (1, "拉取 S3 输入数据"),
         "unpack_and_probe" => (1, "解包与元数据解析"),
         "load_dem" => (2, "加载高程模型 DEM"),
         "auto_coregister" => (3, "基准影像几何精配准"),
@@ -550,6 +551,7 @@ fn map_stage_to_step(stage: &str) -> (u32, &'static str) {
         "ortho_and_fuse" => (5, "正射纠正与全色融合"),
         "radiometric_and_gpu_overviews" => (6, "辐射增强与金字塔构建"),
         "encode_cog_and_quicklook" => (7, "输出 COG 与精度报告"),
+        "s3_upload_output" => (7, "上传产物至 S3 对象存储"),
         "batch_skip" => (1, "批处理跳过已完成景"),
         "done" | "batch_done" => (7, "处理完成"),
         _ => (1, "数据处理"),

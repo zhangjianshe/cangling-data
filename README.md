@@ -52,10 +52,10 @@ cangling-data
 | `GF_WORKER_DIR` | `--work-dir` | `/tmp/cangling-data-worker` |
 | `GF_POLL_INTERVAL_MS` | `--poll-interval-ms` | `2000`（空闲轮询间隔毫秒） |
 | `GF_WORKER_ONCE` | `--once` | `false`（设为 `true` 时处理单任务后退出） |
-| `GF_INPUT` | `-i, --input` | 输入原始景目录或 `.tar.gz` 压缩包 |
-| `GF_OUTPUT_DIR` | `-o, --output-dir` | 单景预处理产物输出目录 |
-| `GF_DEFAULT_DEM` | `--dem` / `--default-dem` | 默认 DEM 高程 GeoTIFF 路径 |
-| `GF_DEFAULT_REF_RASTER` | `--ref-raster` / `--default-ref-raster` | 默认参考正射底图 DOM GeoTIFF 路径 |
+| `GF_INPUT` | `-i, --input` | 输入原始景目录、`.tar.gz`/`.zip` 压缩包，或 `s3://<bucket>/<key_or_prefix>` |
+| `GF_OUTPUT_DIR` | `-o, --output-dir` | 预处理产物输出目录（本地路径或 `s3://<bucket>/<prefix>`） |
+| `GF_DEFAULT_DEM` | `--dem` / `--default-dem` | 默认 DEM 高程 GeoTIFF 路径（本地路径或 `s3://<bucket>/<key>`） |
+| `GF_DEFAULT_REF_RASTER` | `--ref-raster` / `--default-ref-raster` | 默认参考正射底图 DOM GeoTIFF 路径（本地路径或 `s3://<bucket>/<key>`） |
 | `GF_COMPUTE_DEVICE` | `--device` | `auto` \| `gpu` \| `cpu` |
 | `GF_PAN_SHARPEN` | `--pan-sharpen` | `gram-schmidt` \| `brovey` \| `none` |
 | `GF_RADIOMETRIC` | `--radiometric` | `auto-dos` \| `linear-percentile` \| `none` |
@@ -82,6 +82,31 @@ cangling-data
 | `CL_BROKER_CLIENT_HOST` | `HOSTNAME` | 可选，客户端主机名标识 |
 | `CL_BROKER_NODE_TITLE` | `NODE_TITLE` | 可选，节点显示名称（默认「苍灵空间数据预处理」） |
 | `NODE_OUTPUT` | — | 可选，任务结束时将输出变量同步写入 `<NODE_OUTPUT>/output.json` |
+
+### S3 / MinIO 对象存储直连支持（`S3_*`）
+
+当输入或输出使用 `s3://<bucket>/<key_or_prefix>` 时（例如 `-o s3://cangling-imagery/processed/job-001/`），`cangling-data` 会自动在容器本地临时目录完成高速 COG 构建，并支持 16 MiB 分片流式上传至 S3，同时将最终的 `s3://...` 产物 URI 上报至 `cangling-broker` 与 `<NODE_OUTPUT>/output.json`：
+
+```bash
+S3_ENDPOINT="http://minio:9000" \
+S3_ACCESS_KEY="your-access-key" \
+S3_SECRET_KEY="your-secret-key" \
+S3_REGION="cn-north-1" \
+GF_INPUT="s3://cangling-imagery/raw/GF2_PMS1_001.tar.gz" \
+GF_OUTPUT_DIR="s3://cangling-imagery/processed/GF2_PMS1_001" \
+cangling-data
+```
+
+| 环境变量 | 兼容别名 | 默认值 / 说明 |
+| --- | --- | --- |
+| `S3_ENDPOINT` | `AWS_ENDPOINT_URL` | S3 / MinIO 服务端地址（如 `http://minio:9000`） |
+| `S3_ACCESS_KEY` | `S3_ACCESS_KEY_ID`、`AWS_ACCESS_KEY_ID` | S3 Access Key |
+| `S3_SECRET_KEY` | `S3_SECRET_ACCESS_KEY`、`AWS_SECRET_ACCESS_KEY` | S3 Secret Key |
+| `S3_REGION` | `AWS_REGION`、`AWS_DEFAULT_REGION` | 默认 `us-east-1` |
+| `S3_BUCKET` | — | 可选默认桶名（设置后支持 `s3:///prefix` 简写） |
+| `S3_PATH_STYLE` | `S3_FORCE_PATH_STYLE` | 默认 `true`（适配 MinIO / RustFS / Ceph） |
+| `S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | 可选 STS 临时会话凭证 |
+| `S3_ALLOW_INSECURE` | `S3_INSECURE` | 默认 `false`（内网自签名 HTTPS 可设为 `true`） |
 
 ## Docker 与 GitHub Actions 自动构建（amd64 + arm64）
 

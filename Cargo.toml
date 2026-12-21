@@ -15,6 +15,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 flate2 = "1.0"
 zip = { version = "2.4", default-features = false, features = ["flate2", "deflate-flate2", "deflate64"] }
 gdal = { git = "https://github.com/georust/gdal.git", rev = "c0a6266b987a2c2d44aea9956c2cae1ed71445cf" }
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 pollster = "1.0.1"
 prost = "0.13"

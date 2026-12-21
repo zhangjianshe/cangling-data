@@ -243,6 +243,21 @@ pub fn run_batch_pipeline<F>(
     base_cfg: &PreprocessConfig,
     scenes: &[BatchSceneInput],
     opts: BatchOptions,
+    on_progress: F,
+) -> Result<BatchPreprocessReport>
+where
+    F: FnMut(ProgressEvent),
+{
+    run_batch_pipeline_with_remote_existing(base_cfg, scenes, opts, &HashSet::new(), on_progress)
+}
+
+/// Same as [`run_batch_pipeline`], additionally treating any relative POSIX directory present in
+/// `remote_existing_rel_dirs` (e.g. discovered on S3) as already completed when `opts.skip_existing` is set.
+pub fn run_batch_pipeline_with_remote_existing<F>(
+    base_cfg: &PreprocessConfig,
+    scenes: &[BatchSceneInput],
+    opts: BatchOptions,
+    remote_existing_rel_dirs: &HashSet<String>,
     mut on_progress: F,
 ) -> Result<BatchPreprocessReport>
 where
@@ -274,8 +289,17 @@ where
     for (idx, item) in scenes.iter().enumerate() {
         let seq = idx + 1;
         let scene_out_dir = base_cfg.output_dir.join(&item.output_rel_dir);
+        let rel_posix = item
+            .output_rel_dir
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect::<Vec<_>>()
+            .join("/");
 
-        if opts.skip_existing && is_scene_already_completed(&scene_out_dir) {
+        if opts.skip_existing
+            && (is_scene_already_completed(&scene_out_dir)
+                || remote_existing_rel_dirs.contains(&rel_posix))
+        {
             info!(
                 seq,
                 total,
