@@ -167,7 +167,10 @@ impl DiscoveredScene {
             );
         }
 
-        // Classify rasters into MSS (multi-band or *-MSS* / *-WFV* / *-MUX*) and PAN (*-PAN* / *-BWD*)
+        // Classify rasters into MSS (multi-band >= 3 or *-MSS* / *-WFV* / *-MUX* / *-BWDMUX*)
+        // and PAN (1-band *-PAN* / *-BWDPAN* / *-BWD* / *-FWD*).
+        // Multi-band check MUST precede `-BWD` substring matching, otherwise GF7 `*-BWDMUX.tiff`
+        // would be misclassified as PAN and leave `mss_candidates` empty.
         let mut mss_candidates = Vec::new();
         let mut pan_candidates = Vec::new();
 
@@ -177,20 +180,17 @@ impl DiscoveredScene {
                 .with_context(|| format!("failed to open raster {}", tif.display()))?;
             let (w, h) = ds.raster_size();
             let bands = ds.raster_count();
-            if stem_upper.contains("-PAN")
-                || stem_upper.contains("_PAN")
-                || stem_upper.ends_with("PAN")
-                || stem_upper.contains("-BWD")
-            {
-                pan_candidates.push((tif.clone(), w, h, bands));
-            } else if stem_upper.contains("-MSS")
+            if bands >= 3
+                || stem_upper.contains("-MSS")
                 || stem_upper.contains("_MSS")
                 || stem_upper.contains("-MUX")
+                || stem_upper.contains("_MUX")
+                || stem_upper.ends_with("MUX")
                 || stem_upper.contains("-WFV")
-                || bands >= 3
             {
                 mss_candidates.push((tif.clone(), w, h, bands));
             } else if bands == 1 {
+                // Single-band rasters (*-PAN* / *-BWDPAN* / *-BWD* / *-FWD* / standalone PAN)
                 pan_candidates.push((tif.clone(), w, h, bands));
             } else {
                 mss_candidates.push((tif.clone(), w, h, bands));
@@ -365,8 +365,8 @@ fn default_metadata_without_xml(stem: Option<&str>) -> GaofenXmlMetadata {
 
 fn strip_sensor_suffix(raw: &str) -> String {
     for suffix in [
-        "-MSS1", "-MSS2", "-MSS", "-PAN1", "-PAN2", "-PAN", "-MUX", "-WFV1", "-WFV2", "-WFV3",
-        "-WFV4",
+        "-BWDMUX", "-BWDPAN", "-FWDMUX", "-FWDPAN", "-MSS1", "-MSS2", "-MSS", "-PAN1", "-PAN2",
+        "-PAN", "-MUX", "-WFV1", "-WFV2", "-WFV3", "-WFV4", "-BWD", "-FWD",
     ] {
         if let Some(stripped) = raw.strip_suffix(suffix) {
             return stripped.to_string();

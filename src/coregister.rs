@@ -88,9 +88,13 @@ pub fn auto_coregister_with_reference(
     let ov_span_lat = ov_max_lat - ov_min_lat;
     let max_pixels_across = (ov_span_lon / step_dlon).min(ov_span_lat / step_dlat);
 
-    let tpl_size: usize = if max_pixels_across < 240.0 { 28 } else { 48 };
-    let search_rad: isize = ((75.0 / match_step_m).ceil() as isize).clamp(14, 28);
-    let grid_n = 8usize;
+    let (tpl_size, search_m, max_rad, grid_n): (usize, f64, isize, usize) =
+        if max_pixels_across < 400.0 {
+            (28, 75.0, 28, 8)
+        } else {
+            (48, 90.0, 32, 10)
+        };
+    let search_rad: isize = ((search_m / match_step_m).ceil() as isize).clamp(14, max_rad);
 
     // Inset candidate centers by patch half-extent so search windows stay inside valid L1A swath
     let half_ext_px = (tpl_size as f64 * 0.5) + (search_rad as f64) + 2.0;
@@ -747,36 +751,41 @@ impl ReferenceLuminanceSampler {
             }
             let win_w = col1 - col0;
             let win_h = row1 - row0;
-            let mut lum = vec![0.0_f32; win_w * win_h];
+            // Cap read buffer at 6144x6144 so large VRT / 0.5m COG basemaps hit GDAL overviews in milliseconds
+            let buf_w = win_w.min(6144);
+            let buf_h = win_h.min(6144);
+            let mut lum = vec![0.0_f32; buf_w * buf_h];
             let scale = 1.0 / (bands as f32);
             for b in 1..=bands {
                 let buf = ds.rasterband(b)?.read_as::<f32>(
                     (col0 as isize, row0 as isize),
                     (win_w, win_h),
-                    (win_w, win_h),
+                    (buf_w, buf_h),
                     None,
                 )?;
                 for (dst, &v) in lum.iter_mut().zip(buf.data().iter()) {
                     *dst += v * scale;
                 }
             }
+            let eff_dlon = dlon * (win_w as f64 / buf_w as f64);
+            let eff_dlat = dlat * (win_h as f64 / buf_h as f64);
             let approx_gsd_m = dlat * 111_132.92;
             let origin_lon = gt[0] + col0 as f64 * dlon;
             let origin_lat = gt[3] - row0 as f64 * dlat;
             return Ok(Self {
                 origin_lon,
                 origin_lat,
-                pixel_dlon: dlon,
-                pixel_dlat: dlat,
-                width: win_w,
-                height: win_h,
+                pixel_dlon: eff_dlon,
+                pixel_dlat: eff_dlat,
+                width: buf_w,
+                height: buf_h,
                 bbox_wgs84: ref_bbox,
                 approx_gsd_m,
                 lum,
             });
         }
 
-        // Projected CRS reference raster: warp overlap window into WGS84 luminance grid
+        // Projected CRS reference raster / VRT: read ONLY the overlapping sub-window (overview-aware)
         let mut ref_srs = ds
             .spatial_ref()
             .context("projected reference raster lacks CRS")?;
@@ -784,21 +793,30 @@ impl ReferenceLuminanceSampler {
         let to_wgs84 = CoordTransform::new(&ref_srs, &wgs84)?;
         let to_ref = CoordTransform::new(&wgs84, &ref_srs)?;
 
-        let corners_x = [
-            gt[0],
-            gt[0] + ds_w as f64 * gt[1],
-            gt[0] + ds_w as f64 * gt[1] + ds_h as f64 * gt[2],
-            gt[0] + ds_h as f64 * gt[2],
+        let det = gt[1] * gt[5] - gt[2] * gt[4];
+        if det.abs() < 1e-15 {
+            bail!("singular reference GeoTransform");
+        }
+
+        let sample_uv = [
+            (0.0, 0.0),
+            (0.5, 0.0),
+            (1.0, 0.0),
+            (1.0, 0.5),
+            (1.0, 1.0),
+            (0.5, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.5),
         ];
-        let corners_y = [
-            gt[3],
-            gt[3] + ds_w as f64 * gt[4],
-            gt[3] + ds_w as f64 * gt[4] + ds_h as f64 * gt[5],
-            gt[3] + ds_h as f64 * gt[5],
-        ];
-        let mut cx = corners_x.to_vec();
-        let mut cy = corners_y.to_vec();
-        let mut cz = vec![0.0; 4];
+        let mut cx = Vec::with_capacity(sample_uv.len());
+        let mut cy = Vec::with_capacity(sample_uv.len());
+        let mut cz = vec![0.0; sample_uv.len()];
+        for (u, v) in sample_uv {
+            let px = u * ds_w as f64;
+            let py = v * ds_h as f64;
+            cx.push(gt[0] + px * gt[1] + py * gt[2]);
+            cy.push(gt[3] + px * gt[4] + py * gt[5]);
+        }
         to_wgs84.transform_coords(&mut cx, &mut cy, &mut cz)?;
         let ref_bbox = [
             cx.iter().copied().fold(f64::INFINITY, f64::min),
@@ -815,25 +833,81 @@ impl ReferenceLuminanceSampler {
             bail!("projected reference raster does not overlap scene area");
         }
 
-        let approx_gsd_m = gt[1].hypot(gt[4]).max(1.0);
-        let step_deg = (approx_gsd_m / 111_132.92).max(1e-5);
+        // Compute exact projected pixel bounding box of `[min_lon..max_lon, min_lat..max_lat]`
+        let mut qx = Vec::with_capacity(9);
+        let mut qy = Vec::with_capacity(9);
+        let mut qz = vec![0.0; 9];
+        for ry in 0..3 {
+            let lat = min_lat + (ry as f64 * 0.5) * (max_lat - min_lat);
+            for rx in 0..3 {
+                let lon = min_lon + (rx as f64 * 0.5) * (max_lon - min_lon);
+                qx.push(lon);
+                qy.push(lat);
+            }
+        }
+        to_ref.transform_coords(&mut qx, &mut qy, &mut qz)?;
+
+        let mut min_px = f64::INFINITY;
+        let mut max_px = f64::NEG_INFINITY;
+        let mut min_py = f64::INFINITY;
+        let mut max_py = f64::NEG_INFINITY;
+        for i in 0..9 {
+            let dx = qx[i] - gt[0];
+            let dy = qy[i] - gt[3];
+            let px = (gt[5] * dx - gt[2] * dy) / det;
+            let py = (-gt[4] * dx + gt[1] * dy) / det;
+            min_px = min_px.min(px);
+            max_px = max_px.max(px);
+            min_py = min_py.min(py);
+            max_py = max_py.max(py);
+        }
+
+        if max_px <= 4.0
+            || min_px >= (ds_w as f64 - 4.0)
+            || max_py <= 4.0
+            || min_py >= (ds_h as f64 - 4.0)
+        {
+            bail!("projected reference raster window does not overlap scene area");
+        }
+
+        let pad = 8.0;
+        let col0 = ((min_px - pad).floor() as isize).clamp(0, ds_w as isize - 1) as usize;
+        let col1 = ((max_px + pad).ceil() as isize).clamp(1, ds_w as isize) as usize;
+        let row0 = ((min_py - pad).floor() as isize).clamp(0, ds_h as isize - 1) as usize;
+        let row1 = ((max_py + pad).ceil() as isize).clamp(1, ds_h as isize) as usize;
+        if col1 <= col0 + 4 || row1 <= row0 + 4 {
+            bail!("projected reference raster overlap window too small");
+        }
+
+        let win_w = col1 - col0;
+        let win_h = row1 - row0;
+        let buf_w = win_w.min(6144);
+        let buf_h = win_h.min(6144);
+        let scale_x = buf_w as f64 / win_w as f64;
+        let scale_y = buf_h as f64 / win_h as f64;
+
+        let approx_gsd_m = 0.5 * (gt[1].hypot(gt[2]) + gt[4].hypot(gt[5])).max(0.2);
+        let eff_gsd_m = approx_gsd_m * (win_w as f64 / buf_w as f64).max(1.0);
+        let step_deg = (eff_gsd_m / 111_132.92).max(1e-5);
         let grid_w = (((max_lon - min_lon) / step_deg).ceil() as usize).clamp(32, 4096);
         let grid_h = (((max_lat - min_lat) / step_deg).ceil() as usize).clamp(32, 4096);
         let dlon = (max_lon - min_lon) / grid_w as f64;
         let dlat = (max_lat - min_lat) / grid_h as f64;
 
-        let mut src_lum = vec![0.0_f32; ds_w * ds_h];
+        let mut src_lum = vec![0.0_f32; buf_w * buf_h];
         let scale = 1.0 / (bands as f32);
         for b in 1..=bands {
-            let buf = ds
-                .rasterband(b)?
-                .read_as::<f32>((0, 0), (ds_w, ds_h), (ds_w, ds_h), None)?;
+            let buf = ds.rasterband(b)?.read_as::<f32>(
+                (col0 as isize, row0 as isize),
+                (win_w, win_h),
+                (buf_w, buf_h),
+                None,
+            )?;
             for (dst, &v) in src_lum.iter_mut().zip(buf.data().iter()) {
                 *dst += v * scale;
             }
         }
 
-        let det = gt[1] * gt[5] - gt[2] * gt[4];
         let mut xs = Vec::with_capacity(grid_w * grid_h);
         let mut ys = Vec::with_capacity(grid_w * grid_h);
         let mut zs = vec![0.0; grid_w * grid_h];
@@ -851,19 +925,21 @@ impl ReferenceLuminanceSampler {
         for i in 0..lum.len() {
             let dx = xs[i] - gt[0];
             let dy = ys[i] - gt[3];
-            let px = (gt[5] * dx - gt[2] * dy) / det - 0.5;
-            let py = (-gt[4] * dx + gt[1] * dy) / det - 0.5;
-            if px >= 0.0 && py >= 0.0 && px <= (ds_w - 1) as f64 && py <= (ds_h - 1) as f64 {
+            let full_px = (gt[5] * dx - gt[2] * dy) / det;
+            let full_py = (-gt[4] * dx + gt[1] * dy) / det;
+            let px = (full_px - col0 as f64) * scale_x - 0.5;
+            let py = (full_py - row0 as f64) * scale_y - 0.5;
+            if px >= 0.0 && py >= 0.0 && px <= (buf_w - 1) as f64 && py <= (buf_h - 1) as f64 {
                 let x0 = px.floor() as usize;
                 let y0 = py.floor() as usize;
-                let x1 = (x0 + 1).min(ds_w - 1);
-                let y1 = (y0 + 1).min(ds_h - 1);
+                let x1 = (x0 + 1).min(buf_w - 1);
+                let y1 = (y0 + 1).min(buf_h - 1);
                 let tx = (px - x0 as f64) as f32;
                 let ty = (py - y0 as f64) as f32;
-                let top = src_lum[y0 * ds_w + x0]
-                    + tx * (src_lum[y0 * ds_w + x1] - src_lum[y0 * ds_w + x0]);
-                let bot = src_lum[y1 * ds_w + x0]
-                    + tx * (src_lum[y1 * ds_w + x1] - src_lum[y1 * ds_w + x0]);
+                let top = src_lum[y0 * buf_w + x0]
+                    + tx * (src_lum[y0 * buf_w + x1] - src_lum[y0 * buf_w + x0]);
+                let bot = src_lum[y1 * buf_w + x0]
+                    + tx * (src_lum[y1 * buf_w + x1] - src_lum[y1 * buf_w + x0]);
                 lum[i] = top + ty * (bot - top);
             }
         }

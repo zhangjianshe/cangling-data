@@ -230,7 +230,7 @@ struct SampledPan {
 fn sample_pan_bicubic(local_xy: vec2<f32>, win_w: i32, win_h: i32) -> SampledPan {
     let x = local_xy.x;
     let y = local_xy.y;
-    if (x < 0.0 || y < 0.0 || x > f32(win_w - 1) || y > f32(win_h - 1)) {
+    if (win_w <= 0 || win_h <= 0 || x < 0.0 || y < 0.0 || x > f32(win_w - 1) || y > f32(win_h - 1)) {
         return SampledPan(false, 0.0);
     }
 
@@ -319,17 +319,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pan_win_w = i32(params.pan_rpc.affine_b.z);
         let pan_win_h = i32(params.pan_rpc.affine_b.w);
         let pan_sample = sample_pan_bicubic(pan_xy, pan_win_w, pan_win_h);
-        if (pan_sample.valid) {
-            let p_syn = max(1.0, params.fusion_head.x + dot(params.syn_weights, fused));
-            if (pan_mode == 1u) {
-                // Gram-Schmidt covariance detail injection (clamped to prevent dark-shadow overshoot)
-                let delta = clamp(pan_sample.val - p_syn, -0.65 * p_syn, 1.65 * p_syn);
-                fused = fused + params.gs_gains * delta;
-            } else {
-                // NIR-compensated Brovey ratio fusion
-                let ratio = clamp(pan_sample.val / p_syn, 0.35, 2.60);
-                fused = fused * ratio;
-            }
+        if (!pan_sample.valid) {
+            out_buf[out_base] = 0u;
+            out_buf[out_base + 1u] = 0u;
+            return;
+        }
+        let p_syn = max(1.0, params.fusion_head.x + dot(params.syn_weights, fused));
+        if (pan_mode == 1u) {
+            // Gram-Schmidt covariance detail injection (clamped to prevent dark-shadow overshoot)
+            let delta = clamp(pan_sample.val - p_syn, -0.65 * p_syn, 1.65 * p_syn);
+            fused = fused + params.gs_gains * delta;
+        } else {
+            // NIR-compensated Brovey ratio fusion
+            let ratio = clamp(pan_sample.val / p_syn, 0.35, 2.60);
+            fused = fused * ratio;
         }
     }
 

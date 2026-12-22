@@ -16,18 +16,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libvulkan1 \
     mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/work /data
+    && mkdir -p /app/work /data /cangling-base-data
 
 ARG TARGETARCH
 COPY binaries/${TARGETARCH}/cangling-data /usr/local/bin/cangling-data
 
 ENV GF_WORKER_DIR=/app/work \
+    CANGLING_BASE_DATA_DIR=/cangling-base-data \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 
 USER root
 WORKDIR /app
-VOLUME ["/data", "/app/work"]
+VOLUME ["/data", "/app/work", "/cangling-base-data"]
 
 ENTRYPOINT ["cangling-data"]
 CMD []

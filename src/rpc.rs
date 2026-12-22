@@ -653,6 +653,305 @@ impl RpcModel {
     }
 }
 
+/// Extract an exact, topologically valid WGS84 `FootprintSummary` directly from the orthorectified
+/// valid-pixel boolean mask (`mask_w × mask_h` covering `grid_bbox = [west, south, east, north]`).
+///
+/// Why this eliminates footprint-vs-imagery misalignment:
+/// - Dual-camera satellites (e.g. GF-7 `BWD` PAN vs `MUX` MSS) have slightly offset along-track/across-track
+///   fields of view, and raw L1A scenes often carry `DN = 0` border padding.
+/// - Tracing the Y-monotone valid scanline envelope (`[first_valid_x(y), last_valid_x(y)]`) after 3×3
+///   stray-pixel despeckling captures all four tilted swath edges and corners of the *actual* rendered
+///   valid COG pixels while guaranteeing zero self-intersections.
+pub fn extract_coarse_footprint_ring_from_mask(
+    mask: &[bool],
+    mask_w: usize,
+    mask_h: usize,
+    grid_bbox: [f64; 4],
+) -> Option<Vec<[f64; 2]>> {
+    if mask_w < 4 || mask_h < 4 || mask.len() < mask_w.saturating_mul(mask_h) {
+        return None;
+    }
+    let [west, south, east, north] = grid_bbox;
+    let span_lon = east - west;
+    let span_lat = north - south;
+    if !span_lon.is_finite() || !span_lat.is_finite() || span_lon <= 0.0 || span_lat <= 0.0 {
+        return None;
+    }
+    let dx = span_lon / (mask_w as f64);
+    let dy = span_lat / (mask_h as f64);
+
+    // 3×3 despeckle check: keep valid pixels that have at least 2 valid 8-neighbors (ignoring 1-px stray noise).
+    let mut clean = vec![false; mask_w * mask_h];
+    for y in 0..mask_h {
+        let row_off = y * mask_w;
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(mask_h - 1);
+        for x in 0..mask_w {
+            if !mask[row_off + x] {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(mask_w - 1);
+            let mut neighbors = 0u8;
+            'nbr: for ny in y0..=y1 {
+                let nro = ny * mask_w;
+                for nx in x0..=x1 {
+                    if (nx != x || ny != y) && mask[nro + nx] {
+                        neighbors += 1;
+                        if neighbors >= 2 {
+                            clean[row_off + x] = true;
+                            break 'nbr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build directed pixel-corner boundary edges on [0..=mask_w] x [0..=mask_h] (symmetric in X and Y, zero scanline chamfer).
+    let mut adj: std::collections::HashMap<(usize, usize), Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    for y in 0..mask_h {
+        let ro = y * mask_w;
+        for x in 0..mask_w {
+            if !clean[ro + x] {
+                continue;
+            }
+            if y == 0 || !clean[(y - 1) * mask_w + x] {
+                adj.entry((x, y)).or_default().push((x + 1, y));
+            }
+            if x + 1 == mask_w || !clean[ro + x + 1] {
+                adj.entry((x + 1, y)).or_default().push((x + 1, y + 1));
+            }
+            if y + 1 == mask_h || !clean[(y + 1) * mask_w + x] {
+                adj.entry((x + 1, y + 1)).or_default().push((x, y + 1));
+            }
+            if x == 0 || !clean[ro + x - 1] {
+                adj.entry((x, y + 1)).or_default().push((x, y));
+            }
+        }
+    }
+    if adj.is_empty() {
+        return None;
+    }
+
+    // Deterministic outer-loop trace
+    let mut start_keys: Vec<(usize, usize)> = adj.keys().copied().collect();
+    start_keys.sort_unstable();
+    let mut visited: std::collections::HashSet<((usize, usize), (usize, usize))> =
+        std::collections::HashSet::new();
+    let mut best_loop: Vec<[f64; 2]> = Vec::new();
+
+    for start_v in start_keys {
+        let Some(first_neighbors) = adj.get(&start_v).cloned() else {
+            continue;
+        };
+        for nxt in first_neighbors {
+            if !visited.insert((start_v, nxt)) {
+                continue;
+            }
+            let mut loop_pts = vec![[start_v.0 as f64, start_v.1 as f64]];
+            let mut cur_u = start_v;
+            let mut cur_v = nxt;
+            while cur_v != start_v {
+                loop_pts.push([cur_v.0 as f64, cur_v.1 as f64]);
+                let Some(next_list) = adj.get(&cur_v) else {
+                    break;
+                };
+                let dx_in = (cur_v.0 as isize) - (cur_u.0 as isize);
+                let dy_in = (cur_v.1 as isize) - (cur_u.1 as isize);
+                let chosen = next_list
+                    .iter()
+                    .copied()
+                    .filter(|&w| !visited.contains(&(cur_v, w)))
+                    .max_by_key(|&w| {
+                        let dx_out = (w.0 as isize) - (cur_v.0 as isize);
+                        let dy_out = (w.1 as isize) - (cur_v.1 as isize);
+                        dx_in * dy_out - dy_in * dx_out
+                    });
+                let Some(w) = chosen else {
+                    break;
+                };
+                visited.insert((cur_v, w));
+                cur_u = cur_v;
+                cur_v = w;
+            }
+            if loop_pts.len() > best_loop.len() {
+                best_loop = loop_pts;
+            }
+        }
+    }
+
+    if best_loop.len() < 4 {
+        return None;
+    }
+
+    // Anchor closed-contour RDP at the corner furthest from the centroid and its opposite diagonal corner
+    // so true ~90° swath corners are always preserved as sharp vertices.
+    let inv_n = 1.0 / (best_loop.len() as f64);
+    let cx = best_loop.iter().map(|p| p[0]).sum::<f64>() * inv_n;
+    let cy = best_loop.iter().map(|p| p[1]).sum::<f64>() * inv_n;
+    let i0 = best_loop
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let da = (a[0] - cx).powi(2) + (a[1] - cy).powi(2);
+            let db = (b[0] - cx).powi(2) + (b[1] - cy).powi(2);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let mut rot = Vec::with_capacity(best_loop.len());
+    rot.extend_from_slice(&best_loop[i0..]);
+    rot.extend_from_slice(&best_loop[..i0]);
+    let p0 = rot[0];
+    let i_opp = rot
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let da = (a[0] - p0[0]).powi(2) + (a[1] - p0[1]).powi(2);
+            let db = (b[0] - p0[0]).powi(2) + (b[1] - p0[1]).powi(2);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(rot.len() / 2)
+        .clamp(1, rot.len() - 1);
+
+    let half1 = simplify_rdp_chain(&rot[..=i_opp], 2.2);
+    let mut second_input = Vec::with_capacity(rot.len() - i_opp + 1);
+    second_input.extend_from_slice(&rot[i_opp..]);
+    second_input.push(rot[0]);
+    let half2 = simplify_rdp_chain(&second_input, 2.2);
+
+    let mut coarse_open: Vec<[f64; 2]> = Vec::with_capacity(half1.len() + half2.len());
+    for &px_pt in half1
+        .iter()
+        .take(half1.len().saturating_sub(1))
+        .chain(half2.iter().take(half2.len().saturating_sub(1)))
+    {
+        let geo = [west + px_pt[0] * dx, north - px_pt[1] * dy];
+        if coarse_open
+            .last()
+            .is_none_or(|p| (p[0] - geo[0]).abs() > 1e-11 || (p[1] - geo[1]).abs() > 1e-11)
+        {
+            coarse_open.push(geo);
+        }
+    }
+
+    if coarse_open.len() < 3 {
+        None
+    } else {
+        Some(coarse_open)
+    }
+}
+
+pub fn finalize_footprint_ring(
+    open_or_closed_ring: &[[f64; 2]],
+    estimated_gsd_m: f64,
+) -> Option<FootprintSummary> {
+    let mut ring: Vec<[f64; 2]> = Vec::with_capacity(open_or_closed_ring.len() + 1);
+    for &pt in open_or_closed_ring {
+        if ring
+            .last()
+            .is_none_or(|p| (p[0] - pt[0]).abs() > 1e-11 || (p[1] - pt[1]).abs() > 1e-11)
+        {
+            ring.push(pt);
+        }
+    }
+    if ring.len() >= 2
+        && let (Some(&first), Some(&last)) = (ring.first(), ring.last())
+        && (first[0] - last[0]).abs() <= 1e-11
+        && (first[1] - last[1]).abs() <= 1e-11
+    {
+        ring.pop();
+    }
+    if ring.len() < 3 {
+        return None;
+    }
+    if signed_planar_area(&ring) < 0.0 {
+        ring.reverse();
+    }
+    if let Some(&first) = ring.first() {
+        ring.push(first);
+    }
+    if ring.len() < 4 {
+        return None;
+    }
+
+    let area_km2 = ellipsoidal_polygon_area_km2(&ring);
+    if !area_km2.is_finite() || area_km2 <= 0.0 {
+        return None;
+    }
+    let (multipolygon, bbox) = split_ring_antimeridian(&ring);
+    Some(FootprintSummary {
+        bbox,
+        multipolygon,
+        area_km2,
+        estimated_gsd_m,
+    })
+}
+
+pub fn extract_valid_footprint_from_mask(
+    mask: &[bool],
+    mask_w: usize,
+    mask_h: usize,
+    grid_bbox: [f64; 4],
+    estimated_gsd_m: f64,
+) -> Option<FootprintSummary> {
+    let open_ring = extract_coarse_footprint_ring_from_mask(mask, mask_w, mask_h, grid_bbox)?;
+    finalize_footprint_ring(&open_ring, estimated_gsd_m)
+}
+
+fn simplify_rdp_chain(points: &[[f64; 2]], epsilon: f64) -> Vec<[f64; 2]> {
+    if points.len() <= 2 || epsilon <= 0.0 {
+        return points.to_vec();
+    }
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let eps_sq = epsilon * epsilon;
+    let mut stack = vec![(0usize, points.len() - 1)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = points[start];
+        let b = points[end];
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let ab_len_sq = abx * abx + aby * aby;
+        let mut max_dist_sq = -1.0_f64;
+        let mut max_idx = start;
+        for (i, &p) in points.iter().enumerate().take(end).skip(start + 1) {
+            let apx = p[0] - a[0];
+            let apy = p[1] - a[1];
+            let dist_sq = if ab_len_sq <= 1e-24 {
+                apx * apx + apy * apy
+            } else {
+                let t = ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0);
+                let proj_x = a[0] + t * abx;
+                let proj_y = a[1] + t * aby;
+                (p[0] - proj_x).powi(2) + (p[1] - proj_y).powi(2)
+            };
+            if dist_sq > max_dist_sq {
+                max_dist_sq = dist_sq;
+                max_idx = i;
+            }
+        }
+        if max_dist_sq > eps_sq && max_idx > start && max_idx < end {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+    points
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| keep[i].then_some(p))
+        .collect()
+}
+
 /// Standard NITF RPC00B 20-term cubic basis for normalized `(L=lon, P=lat, H=height)`.
 #[inline]
 pub fn rpc_basis20(l: f64, p: f64, h: f64) -> [f64; 20] {
@@ -1105,5 +1404,66 @@ END;
         let (mp, bbox) = split_ring_antimeridian(&ring);
         assert_eq!(mp.len(), 2, "expected 2 polygons split at 180 deg");
         assert!(bbox[0] >= -180.0 && bbox[2] <= 180.0);
+    }
+
+    #[test]
+    fn extracts_tight_valid_footprint_from_tilted_swath_mask() {
+        let (w, h) = (200usize, 200usize);
+        let grid_bbox = [117.0, 37.2, 117.4, 37.6];
+        let mut mask = vec![false; w * h];
+        // Simulate a tilted valid MSS swath stopping 12 rows short of the bottom PAN grid border
+        for y in 10..188 {
+            let shift = ((y - 10) as isize) / 6;
+            let x0 = (25 + shift) as usize;
+            let x1 = (155 + shift).min(195) as usize;
+            for x in x0..=x1 {
+                mask[y * w + x] = true;
+            }
+        }
+        // Single isolated noise pixel outside the swath must be ignored by 3x3 despeckle
+        mask[198 * w + 10] = true;
+
+        let fp = extract_valid_footprint_from_mask(&mask, w, h, grid_bbox, 0.65)
+            .expect("extract valid footprint");
+        // Bottom 12 rows out of 200 = 6% of 0.4 deg = 0.024 deg -> south bbox must tighten to ~37.224
+        assert!(
+            (fp.bbox[1] - 37.224).abs() < 0.003,
+            "unexpected south bbox {}",
+            fp.bbox[1]
+        );
+        assert!(
+            (fp.bbox[3] - 37.580).abs() < 0.003,
+            "unexpected north bbox {}",
+            fp.bbox[3]
+        );
+        assert!(fp.area_km2 > 100.0);
+        assert_eq!(fp.multipolygon.len(), 1);
+        assert!(fp.multipolygon[0][0].len() >= 5);
+
+        // Verify a rotated rectangle (~12° orbit tilt) produces 4 sharp right-angle corners without horizontal bevels
+        let mut rot_mask = vec![false; w * h];
+        let (cx, cy) = (100.0_f64, 100.0_f64);
+        let theta = 12.0_f64.to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f64 + 0.5) - cx;
+                let dy = (y as f64 + 0.5) - cy;
+                let rx = dx * ct + dy * st;
+                let ry = -dx * st + dy * ct;
+                if rx.abs() <= 55.0 && ry.abs() <= 68.0 {
+                    rot_mask[y * w + x] = true;
+                }
+            }
+        }
+        let rot_fp = extract_valid_footprint_from_mask(&rot_mask, w, h, grid_bbox, 0.65)
+            .expect("rotated rectangle footprint");
+        // Closed ring of 4 sharp corners has exactly 5 points (first == last)
+        assert_eq!(
+            rot_fp.multipolygon[0][0].len(),
+            5,
+            "rotated rectangle should simplify to 4 sharp corners, got {:?}",
+            rot_fp.multipolygon[0][0]
+        );
     }
 }

@@ -2,6 +2,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -215,15 +217,53 @@ impl TiledGeoTiffStaging {
     /// Pre-allocate empty overview IFDs (`resampling = "NONE"`, zero CPU downsampling) and inject
     /// GPU-computed `UInt16` pyramid overview levels directly.
     pub fn attach_gpu_overviews_u16(&mut self, levels: &[PyramidLevel<u16>]) -> Result<()> {
+        self.attach_gpu_overviews_u16_with_progress(levels, |_, _| {})
+    }
+
+    pub fn attach_gpu_overviews_u16_with_progress<F>(
+        &mut self,
+        levels: &[PyramidLevel<u16>],
+        mut on_step: F,
+    ) -> Result<()>
+    where
+        F: FnMut(f32, String),
+    {
         if levels.is_empty() {
             return Ok(());
         }
+        let total = levels.len();
+        let total_bytes: u64 = levels
+            .iter()
+            .map(|l| (l.width as u64) * (l.height as u64) * (self.bands as u64) * 2)
+            .sum::<u64>()
+            .max(1);
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+
+        on_step(
+            0.02,
+            format!("正在预分配 16-bit 多光谱 {total} 级金字塔目录 (共 {total_mb:.0} MB)"),
+        );
         let factors: Vec<i32> = levels.iter().map(|l| l.factor).collect();
         self.dataset
             .build_overviews("NONE", &factors, &[])
             .context("failed to allocate empty UInt16 overview IFDs")?;
 
+        let mut written_bytes: u64 = 0;
         for (ov_idx, lvl) in levels.iter().enumerate() {
+            let report_per_band = lvl.width * lvl.height >= 4_000_000;
+            if report_per_band {
+                let frac0 =
+                    (0.05 + 0.95 * (written_bytes as f32 / total_bytes as f32)).clamp(0.04, 0.99);
+                on_step(
+                    frac0,
+                    format!(
+                        "正在写入 16-bit 多光谱金字塔 1/{} 层级 · 波段 1/{} ({:.0}/{total_mb:.0} MB)",
+                        lvl.factor,
+                        self.bands,
+                        written_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+            }
             let mut plane = vec![0u16; lvl.width * lvl.height];
             for b in 0..self.bands {
                 let rb = self.dataset.rasterband(b + 1)?;
@@ -250,6 +290,34 @@ impl TiledGeoTiffStaging {
                     let mut buf = Buffer::new((ow, oh), cropped);
                     ov_band.write((0, 0), (ow, oh), &mut buf)?;
                 }
+                written_bytes += (lvl.width as u64) * (lvl.height as u64) * 2;
+                if report_per_band {
+                    let frac = (0.05 + 0.95 * (written_bytes as f32 / total_bytes as f32))
+                        .clamp(0.05, 1.0);
+                    let written_mb = written_bytes as f64 / (1024.0 * 1024.0);
+                    on_step(
+                        frac,
+                        format!(
+                            "正在写入 16-bit 多光谱金字塔 1/{} 层级 · 波段 {}/{} ({written_mb:.0}/{total_mb:.0} MB)",
+                            lvl.factor,
+                            b + 1,
+                            self.bands
+                        ),
+                    );
+                }
+            }
+            if !report_per_band {
+                let frac =
+                    (0.05 + 0.95 * (written_bytes as f32 / total_bytes as f32)).clamp(0.05, 1.0);
+                let written_mb = written_bytes as f64 / (1024.0 * 1024.0);
+                on_step(
+                    frac,
+                    format!(
+                        "正在写入 16-bit 多光谱金字塔 1/{} 层级 ({}/{total} · {written_mb:.0}/{total_mb:.0} MB)",
+                        lvl.factor,
+                        ov_idx + 1
+                    ),
+                );
             }
         }
         Ok(())
@@ -258,15 +326,52 @@ impl TiledGeoTiffStaging {
     /// Pre-allocate empty overview IFDs (`resampling = "NONE"`) and inject GPU-computed `RGBA8`
     /// pyramid overview levels directly.
     pub fn attach_gpu_overviews_rgba8(&mut self, levels: &[PyramidLevel<u8>]) -> Result<()> {
+        self.attach_gpu_overviews_rgba8_with_progress(levels, |_, _| {})
+    }
+
+    pub fn attach_gpu_overviews_rgba8_with_progress<F>(
+        &mut self,
+        levels: &[PyramidLevel<u8>],
+        mut on_step: F,
+    ) -> Result<()>
+    where
+        F: FnMut(f32, String),
+    {
         if levels.is_empty() {
             return Ok(());
         }
+        let total = levels.len();
+        let total_bytes: u64 = levels
+            .iter()
+            .map(|l| (l.width as u64) * (l.height as u64) * 4)
+            .sum::<u64>()
+            .max(1);
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+
+        on_step(
+            0.02,
+            format!("正在预分配 8-bit 真彩色 {total} 级金字塔目录 (共 {total_mb:.0} MB)"),
+        );
         let factors: Vec<i32> = levels.iter().map(|l| l.factor).collect();
         self.dataset
             .build_overviews("NONE", &factors, &[])
             .context("failed to allocate empty RGBA8 overview IFDs")?;
 
+        let mut written_bytes: u64 = 0;
         for (ov_idx, lvl) in levels.iter().enumerate() {
+            let report_per_ch = lvl.width * lvl.height >= 4_000_000;
+            if report_per_ch {
+                let frac0 =
+                    (0.05 + 0.95 * (written_bytes as f32 / total_bytes as f32)).clamp(0.04, 0.99);
+                on_step(
+                    frac0,
+                    format!(
+                        "正在写入 8-bit 真彩色金字塔 1/{} 层级 · 通道 1/4 ({:.0}/{total_mb:.0} MB)",
+                        lvl.factor,
+                        written_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+            }
             let mut plane = vec![0u8; lvl.width * lvl.height];
             for ch in 0..4 {
                 let rb = self.dataset.rasterband(ch + 1)?;
@@ -292,6 +397,33 @@ impl TiledGeoTiffStaging {
                     let mut buf = Buffer::new((ow, oh), cropped);
                     ov_band.write((0, 0), (ow, oh), &mut buf)?;
                 }
+                written_bytes += (lvl.width as u64) * (lvl.height as u64);
+                if report_per_ch {
+                    let frac = (0.05 + 0.95 * (written_bytes as f32 / total_bytes as f32))
+                        .clamp(0.05, 1.0);
+                    let written_mb = written_bytes as f64 / (1024.0 * 1024.0);
+                    on_step(
+                        frac,
+                        format!(
+                            "正在写入 8-bit 真彩色金字塔 1/{} 层级 · 通道 {}/4 ({written_mb:.0}/{total_mb:.0} MB)",
+                            lvl.factor,
+                            ch + 1
+                        ),
+                    );
+                }
+            }
+            if !report_per_ch {
+                let frac =
+                    (0.05 + 0.95 * (written_bytes as f32 / total_bytes as f32)).clamp(0.05, 1.0);
+                let written_mb = written_bytes as f64 / (1024.0 * 1024.0);
+                on_step(
+                    frac,
+                    format!(
+                        "正在写入 8-bit 真彩色金字塔 1/{} 层级 ({}/{total} · {written_mb:.0}/{total_mb:.0} MB)",
+                        lvl.factor,
+                        ov_idx + 1
+                    ),
+                );
             }
         }
         Ok(())
@@ -309,6 +441,87 @@ impl TiledGeoTiffStaging {
 ///   into the projected COG via multi-threaded `gdalwarp -of COG`.
 #[allow(clippy::too_many_arguments)]
 pub fn transcode_staging_to_cog(
+    staging_path: &Path,
+    cog_dest_path: &Path,
+    is_uint16_analytic: bool,
+    compression: CogCompression,
+    has_gpu_overviews: bool,
+    target_epsg: u32,
+    target_gsd_m: f64,
+) -> Result<()> {
+    transcode_staging_to_cog_with_progress(
+        staging_path,
+        cog_dest_path,
+        is_uint16_analytic,
+        compression,
+        has_gpu_overviews,
+        target_epsg,
+        target_gsd_m,
+        |_, _| {},
+    )
+}
+
+fn probe_growing_cog_bytes(cog_dest_path: &Path) -> u64 {
+    let direct = fs::metadata(cog_dest_path).map(|m| m.len()).unwrap_or(0);
+    let tmp_path = PathBuf::from(format!("{}.tmp", cog_dest_path.display()));
+    let tmp_len = fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
+    let ovr_tmp_path = PathBuf::from(format!("{}.ovr.tmp", cog_dest_path.display()));
+    let ovr_len = fs::metadata(&ovr_tmp_path).map(|m| m.len()).unwrap_or(0);
+    direct.max(tmp_len.saturating_add(ovr_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn transcode_staging_to_cog_with_progress<F>(
+    staging_path: &Path,
+    cog_dest_path: &Path,
+    is_uint16_analytic: bool,
+    compression: CogCompression,
+    has_gpu_overviews: bool,
+    target_epsg: u32,
+    target_gsd_m: f64,
+    mut on_tick: F,
+) -> Result<()>
+where
+    F: FnMut(u64, f64),
+{
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let done_ref = &done;
+        let worker = s.spawn(move || {
+            let res = transcode_staging_to_cog_inner(
+                staging_path,
+                cog_dest_path,
+                is_uint16_analytic,
+                compression,
+                has_gpu_overviews,
+                target_epsg,
+                target_gsd_m,
+            );
+            done_ref.store(true, Ordering::Relaxed);
+            res
+        });
+
+        let started = Instant::now();
+        let mut ticks: u64 = 0;
+        while !done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(250));
+            if done.load(Ordering::Relaxed) {
+                break;
+            }
+            ticks += 1;
+            if ticks.is_multiple_of(4) {
+                let bytes = probe_growing_cog_bytes(cog_dest_path);
+                on_tick(bytes, started.elapsed().as_secs_f64());
+            }
+        }
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("COG writer thread panicked"))?
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcode_staging_to_cog_inner(
     staging_path: &Path,
     cog_dest_path: &Path,
     is_uint16_analytic: bool,
@@ -565,6 +778,15 @@ pub fn write_stac_item_json(
             "href": "./preprocess_report.json",
             "type": "application/json",
             "title": "cangling-data Preprocessing Provenance Report",
+            "roles": ["metadata"]
+        }),
+    );
+    assets.insert(
+        "accuracy_report_html".to_string(),
+        json!({
+            "href": "./accuracy_report.html",
+            "type": "text/html; charset=utf-8",
+            "title": "Self-Contained Geometric & Elevation Accuracy Report (HTML)",
             "roles": ["metadata"]
         }),
     );

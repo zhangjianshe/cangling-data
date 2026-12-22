@@ -927,6 +927,8 @@ fn guess_content_type(path: &Path) -> &'static str {
         "image/jpeg"
     } else if lower.ends_with(".json") || lower.ends_with(".geojson") {
         "application/json"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
     } else if lower.ends_with(".md") {
         "text/markdown; charset=utf-8"
     } else if lower.ends_with(".xml") {

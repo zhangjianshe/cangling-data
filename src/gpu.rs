@@ -595,12 +595,25 @@ impl GpuPreprocessor {
         &self,
         level1: PyramidLevel<u16>,
     ) -> Result<Vec<PyramidLevel<u16>>> {
+        self.build_u16_4ch_pyramid_from_level1_with_progress(level1, |_, _, _, _, _| {})
+    }
+
+    pub fn build_u16_4ch_pyramid_from_level1_with_progress<F>(
+        &self,
+        level1: PyramidLevel<u16>,
+        mut on_level: F,
+    ) -> Result<Vec<PyramidLevel<u16>>>
+    where
+        F: FnMut(usize, usize, i32, usize, usize),
+    {
         let max_buf = self.device.limits().max_storage_buffer_binding_size as usize;
         let l1_bytes: &[u8] = bytemuck::cast_slice(&level1.pixels);
         if l1_bytes.len() > max_buf {
-            return Ok(crate::cpu_kernel::build_u16_4ch_pyramid_from_level1_cpu(
-                level1,
-            ));
+            return Ok(
+                crate::cpu_kernel::build_u16_4ch_pyramid_from_level1_cpu_with_progress(
+                    level1, on_level,
+                ),
+            );
         }
 
         let mut levels = Vec::new();
@@ -719,7 +732,8 @@ impl GpuPreprocessor {
                 .context("GPU pyramid map_async failed")?;
         }
 
-        for (factor, w, h, rb) in pending_readbacks {
+        let total_rb = pending_readbacks.len();
+        for (idx, (factor, w, h, rb)) in pending_readbacks.into_iter().enumerate() {
             let mapped = rb
                 .slice(..)
                 .get_mapped_range()
@@ -734,6 +748,7 @@ impl GpuPreprocessor {
                 height: h,
                 pixels,
             });
+            on_level(idx + 1, total_rb, factor, w, h);
         }
 
         Ok(levels)
@@ -744,11 +759,24 @@ impl GpuPreprocessor {
         &self,
         level1: PyramidLevel<u8>,
     ) -> Result<Vec<PyramidLevel<u8>>> {
+        self.build_rgba8_pyramid_from_level1_with_progress(level1, |_, _, _, _, _| {})
+    }
+
+    pub fn build_rgba8_pyramid_from_level1_with_progress<F>(
+        &self,
+        level1: PyramidLevel<u8>,
+        mut on_level: F,
+    ) -> Result<Vec<PyramidLevel<u8>>>
+    where
+        F: FnMut(usize, usize, i32, usize, usize),
+    {
         let max_buf = self.device.limits().max_storage_buffer_binding_size as usize;
         if level1.pixels.len() > max_buf {
-            return Ok(crate::cpu_kernel::build_rgba8_pyramid_from_level1_cpu(
-                level1,
-            ));
+            return Ok(
+                crate::cpu_kernel::build_rgba8_pyramid_from_level1_cpu_with_progress(
+                    level1, on_level,
+                ),
+            );
         }
 
         let mut levels = Vec::new();
@@ -867,7 +895,8 @@ impl GpuPreprocessor {
                 .context("GPU RGBA pyramid map_async failed")?;
         }
 
-        for (factor, w, h, rb) in pending_readbacks {
+        let total_rb = pending_readbacks.len();
+        for (idx, (factor, w, h, rb)) in pending_readbacks.into_iter().enumerate() {
             let mapped = rb
                 .slice(..)
                 .get_mapped_range()
@@ -881,6 +910,7 @@ impl GpuPreprocessor {
                 height: h,
                 pixels,
             });
+            on_level(idx + 1, total_rb, factor, w, h);
         }
 
         Ok(levels)

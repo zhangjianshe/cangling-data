@@ -1,4 +1,5 @@
 pub mod accuracy_report;
+pub mod base_data;
 pub mod batch;
 pub mod broker_reporter;
 pub mod cog_writer;

@@ -1,9 +1,11 @@
 use gdal::Dataset;
 use tempfile::tempdir;
 
+use cangling_data::base_data::{BaseDataRegistry, set_base_data_dir_override};
 use cangling_data::batch::{
     BatchOptions, BatchSceneStatus, resolve_batch_inputs, run_batch_pipeline,
 };
+use cangling_data::dem::DemGrid;
 use cangling_data::kernel_types::{CogCompression, ComputeDevicePreference, PanSharpenMode};
 use cangling_data::pipeline::{PreprocessConfig, run_preprocess_pipeline};
 use cangling_data::radiometric::RadiometricMode;
@@ -49,11 +51,17 @@ fn end_to_end_gf2_coregister_pansharpen_gpu_and_cpu_parity() {
         coreg.rmse_after_px
     );
 
-    // Verify accuracy & provenance reports (JSON + Markdown) are emitted alongside COG outputs
+    // Verify accuracy & provenance reports (HTML + JSON + Markdown) are emitted alongside COG outputs
     let acc_json_path = out_gpu.join("accuracy_report.json");
     let acc_md_path = out_gpu.join("accuracy_report.md");
+    let acc_html_path = out_gpu.join("accuracy_report.html");
     assert!(acc_json_path.exists(), "accuracy_report.json should exist");
     assert!(acc_md_path.exists(), "accuracy_report.md should exist");
+    assert!(acc_html_path.exists(), "accuracy_report.html should exist");
+    let html_text = std::fs::read_to_string(&acc_html_path).expect("read accuracy_report.html");
+    assert!(html_text.contains("<!DOCTYPE html>"));
+    assert!(html_text.contains("data:image/webp;base64,"));
+    assert!(html_text.contains("id=\"accuracy-report-data\""));
     assert!(rep_gpu.accuracy_report.dem.used_external_dem);
     assert!(
         rep_gpu
@@ -211,5 +219,77 @@ fn batch_directory_discovers_archives_and_subdirs_and_supports_skip_existing() {
         rep2.scenes
             .iter()
             .all(|s| s.status == BatchSceneStatus::Skipped)
+    );
+}
+
+#[test]
+fn base_data_dir_auto_discovers_dem_geoid_and_ref_raster() {
+    let tmp = tempdir().expect("create tempdir");
+    let sample_dir = tmp.path().join("sample");
+    let manifest = generate_synthetic_gf2_bundle(&sample_dir).expect("generate synthetic GF2 L1A");
+
+    // Populate a mock cangling-base-data volume with dem/china_cop30.vrt (or .tif) and ref/ref_dom.tif
+    let base_dir = tmp.path().join("cangling-base-data");
+    std::fs::create_dir_all(base_dir.join("dem")).unwrap();
+    std::fs::create_dir_all(base_dir.join("geoid")).unwrap();
+    std::fs::create_dir_all(base_dir.join("ref")).unwrap();
+    std::fs::copy(&manifest.dem_path, base_dir.join("dem/china_cop30.vrt")).unwrap();
+    std::fs::copy(&manifest.ref_dom_path, base_dir.join("ref/ref_dom.tif")).unwrap();
+
+    // If the real host base-data geoid exists, verify EGM2008 geoid shift at Shandong (117.1E, 37.4N)
+    let host_base = std::path::Path::new("/zjs/satway/cangling-base-data");
+    if host_base.join("dem/china_cop30.vrt").is_file()
+        && host_base.join("geoid/us_nga_egm08_25.tif").is_file()
+    {
+        let reg = BaseDataRegistry::from_opt_or_env(Some(host_base)).unwrap();
+        let cands = reg.discover_dem_candidates([117.0, 37.3, 117.3, 37.6]);
+        assert!(!cands.is_empty(), "should discover china_cop30.vrt");
+        let real_dem = DemGrid::from_candidates_with_base_dir(
+            &cands,
+            [117.0, 37.3, 117.3, 37.6],
+            30.0,
+            Some(host_base),
+        )
+        .expect("load china_cop30 + EGM2008 geoid");
+        assert!(
+            real_dem.geoid_corrected,
+            "expected EGM2008 geoid normalization"
+        );
+        let n_m = real_dem.mean_geoid_undulation_m.unwrap();
+        assert!(
+            (-9.5..-5.5).contains(&n_m),
+            "expected Shandong EGM2008 undulation around -7.5m, got {n_m}"
+        );
+    }
+
+    set_base_data_dir_override(Some(base_dir.clone()));
+    let out_auto = tmp.path().join("out_auto");
+    let cfg_auto = PreprocessConfig {
+        input_path: manifest.raw_dir_path.clone(),
+        output_dir: out_auto.clone(),
+        dem_path: None,
+        ref_raster_path: None,
+        device: ComputeDevicePreference::Auto,
+        pan_sharpen: PanSharpenMode::GramSchmidt,
+        radiometric: RadiometricMode::AutoDos,
+        cog_compression: CogCompression::Zstd,
+        target_crs: "EPSG:4490".to_string(),
+        target_gsd_m: None,
+        tile_size: 1024,
+        emit_visual_cog: false,
+        quicklook_max_dim: 512,
+    };
+    let rep = run_preprocess_pipeline(&cfg_auto, |_| {});
+    set_base_data_dir_override(None);
+    let rep = rep.expect("auto base-data pipeline run");
+
+    assert!(
+        rep.accuracy_report.dem.used_external_dem,
+        "should auto-load DEM from CANGLING_BASE_DATA_DIR"
+    );
+    assert_eq!(rep.accuracy_report.dem.source_name, "china_cop30.vrt");
+    assert!(
+        rep.accuracy_report.reference_imagery.coregistration_applied,
+        "should auto-match and apply reference raster from CANGLING_BASE_DATA_DIR/ref"
     );
 }

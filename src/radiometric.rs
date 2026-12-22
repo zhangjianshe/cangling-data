@@ -185,20 +185,16 @@ impl RadiometricModel {
             let Some(st) = self.bands.get(band_idx) else {
                 return lut;
             };
-            let floor = if already_dos_subtracted {
-                0.0
-            } else {
-                st.haze_floor_dn as f32
-            };
-            let lo = (st.low_stretch_dn as f32 - floor).max(1.0);
-            let hi = (st.high_stretch_dn as f32 - floor).max(lo + 1.0);
+            let haze = st.haze_floor_dn as f32;
+            let lo = (st.low_stretch_dn as f32 - haze).max(1.0);
+            let hi = (st.high_stretch_dn as f32 - haze).max(lo + 1.0);
             let span = hi - lo;
 
             for (dn, slot) in lut.iter_mut().enumerate().skip(1) {
                 let shifted = if already_dos_subtracted {
                     dn as f32
                 } else {
-                    (dn as f32 - floor).max(0.0)
+                    (dn as f32 - haze).max(0.0)
                 };
                 let raw_norm = (shifted - lo) / span;
                 // Soft highlight shoulder roll-off above 0.85 so bright clouds retain texture without harsh clipping

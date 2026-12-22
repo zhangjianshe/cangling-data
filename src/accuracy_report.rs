@@ -25,6 +25,22 @@ pub struct DemProvenance {
     pub max_elevation_m: f64,
     pub mean_elevation_m: f64,
     pub fallback_height_m: f64,
+    #[serde(default)]
+    pub vertical_datum: String,
+    #[serde(default)]
+    pub geoid_corrected: bool,
+    #[serde(default)]
+    pub geoid_model: Option<String>,
+    #[serde(default)]
+    pub mean_geoid_undulation_m: Option<f64>,
+    #[serde(default)]
+    pub orthometric_min_m: Option<f64>,
+    #[serde(default)]
+    pub orthometric_max_m: Option<f64>,
+    #[serde(default)]
+    pub orthometric_mean_m: Option<f64>,
+    #[serde(default)]
+    pub valid_coverage_pct: Option<f64>,
     pub notes: String,
 }
 
@@ -138,7 +154,8 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
     let center_lat = 0.5 * (inp.footprint.bbox[1] + inp.footprint.bbox[3]);
     let (min_h, max_h, mean_h) = inp.dem.elevation_stats();
 
-    let dem_prov = match inp.dem_path {
+    let effective_dem_path = inp.dem_path.or(inp.dem.source_path.as_deref());
+    let dem_prov = match effective_dem_path {
         Some(path) => {
             let name = path
                 .file_name()
@@ -146,6 +163,31 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| path.display().to_string());
             let (source_crs, resolution_m) = probe_raster_crs_and_gsd(path, center_lat);
+            let cov_pct = round2((inp.dem.valid_coverage_ratio * 100.0).clamp(0.0, 100.0));
+            let orth_stats = inp.dem.orthometric_stats_m;
+            let (vertical_datum, notes) = if inp.dem.geoid_corrected {
+                let g_name = inp
+                    .dem
+                    .geoid_model_name
+                    .as_deref()
+                    .unwrap_or("EGM2008/EGM96");
+                let mean_n = inp.dem.mean_geoid_undulation_m.unwrap_or(0.0);
+                let [o_min, o_max, o_mean] =
+                    orth_stats.unwrap_or([min_h - mean_n, max_h - mean_n, mean_h - mean_n]);
+                (
+                    format!("WGS84/CGCS2000 椭球高（经 {g_name} 归算）"),
+                    format!(
+                        "仅按本景空间包络框局部裁剪外部 DEM（有效覆盖率 {:.1}%）：本景覆盖区真实海拔高程（正高 H）为 {:.1} ~ {:.1} m（均值 {:.1} m），经 {} 大地水准面模型（景内平均差距 N = {:+.2} m）归算为星载 RPC 物理定义的 WGS84/CGCS2000 椭球高 h = H + N（{:.1} ~ {:.1} m）后执行逐像元双线性内插正射纠正。",
+                        cov_pct, o_min, o_max, o_mean, g_name, mean_n, min_h, max_h
+                    ),
+                )
+            } else {
+                (
+                    "WGS84/CGCS2000 椭球高（直接采样）".to_string(),
+                    "已按本景空间包络框局部裁剪外部数字高程模型（DEM），执行逐像元 RPC 地形正射纠正（双线性内插）。"
+                        .to_string(),
+                )
+            };
             DemProvenance {
                 used_external_dem: true,
                 source_name: name,
@@ -157,8 +199,15 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 max_elevation_m: round2(max_h),
                 mean_elevation_m: round2(mean_h),
                 fallback_height_m: round2(inp.dem.fallback_height_m as f64),
-                notes: "已加载外部数字高程模型（DEM）进行逐像元 RPC 地形正射纠正（双线性内插）。"
-                    .to_string(),
+                vertical_datum,
+                geoid_corrected: inp.dem.geoid_corrected,
+                geoid_model: inp.dem.geoid_model_name.clone(),
+                mean_geoid_undulation_m: inp.dem.mean_geoid_undulation_m.map(round2),
+                orthometric_min_m: orth_stats.map(|s| round2(s[0])),
+                orthometric_max_m: orth_stats.map(|s| round2(s[1])),
+                orthometric_mean_m: orth_stats.map(|s| round2(s[2])),
+                valid_coverage_pct: Some(cov_pct),
+                notes,
             }
         }
         None => DemProvenance {
@@ -172,8 +221,16 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
             max_elevation_m: round2(max_h),
             mean_elevation_m: round2(mean_h),
             fallback_height_m: round2(inp.dem.fallback_height_m as f64),
+            vertical_datum: "星载 RPC 平均椭球高常平面".to_string(),
+            geoid_corrected: false,
+            geoid_model: None,
+            mean_geoid_undulation_m: None,
+            orthometric_min_m: None,
+            orthometric_max_m: None,
+            orthometric_mean_m: None,
+            valid_coverage_pct: None,
             notes: format!(
-                "本次处理未提供外部 DEM 文件，采用景平均高程 {:.1} m 的常高程平面执行 RPC 正射投影；山区或起伏较大区域建议配置 30m/12.5m DEM 以消除地形投影差。",
+                "本次处理未提供外部 DEM 文件，采用景平均高程 {:.1} m 的常高程平面执行 RPC 正射投影；山区或起伏较大区域建议通过 CANGLING_BASE_DATA_DIR 或 --dem 配置 30m/12.5m DEM 以消除地形投影差。",
                 inp.dem.fallback_height_m
             ),
         },
@@ -372,12 +429,40 @@ pub fn render_accuracy_report_markdown(r: &AccuracyReport) -> String {
     }
     let _ = writeln!(
         md,
+        "| 高程基准面（Vertical Datum） | `{}` |",
+        if r.dem.vertical_datum.is_empty() {
+            "—"
+        } else {
+            &r.dem.vertical_datum
+        }
+    );
+    if let Some(n_m) = r.dem.mean_geoid_undulation_m {
+        let _ = writeln!(
+            md,
+            "| 景内平均大地水准面差距（N） | `{:+.2} m`（`{}`） |",
+            n_m,
+            r.dem.geoid_model.as_deref().unwrap_or("EGM")
+        );
+    }
+    let _ = writeln!(
+        md,
         "| 景范围采样网格 | `{} × {}` |",
         r.dem.grid_size[0], r.dem.grid_size[1]
     );
+    if let (Some(omin), Some(omean), Some(omax)) = (
+        r.dem.orthometric_min_m,
+        r.dem.orthometric_mean_m,
+        r.dem.orthometric_max_m,
+    ) {
+        let _ = writeln!(
+            md,
+            "| 本景覆盖区海拔高程（正高 H：最小 / 均值 / 最大） | `{:.1} m / {:.1} m / {:.1} m` |",
+            omin, omean, omax
+        );
+    }
     let _ = writeln!(
         md,
-        "| 景内高程统计（最小 / 均值 / 最大） | `{:.1} m / {:.1} m / {:.1} m` |",
+        "| 本景 RPC 椭球高统计（h = H + N：最小 / 均值 / 最大） | `{:.1} m / {:.1} m / {:.1} m` |",
         r.dem.min_elevation_m, r.dem.mean_elevation_m, r.dem.max_elevation_m
     );
     let _ = writeln!(
@@ -509,6 +594,976 @@ pub fn write_accuracy_report_files(
     fs::write(md_path, md_text)
         .with_context(|| format!("failed to write {}", md_path.display()))?;
     Ok(())
+}
+
+/// Write a single self-contained `accuracy_report.html` page containing all styles, visual
+/// accuracy charts, embedded Base64 quicklook thumbnail (when `quicklook_path` exists), and
+/// embedded raw JSON payload.
+pub fn write_accuracy_report_html(
+    html_path: &Path,
+    report: &AccuracyReport,
+    quicklook_path: Option<&Path>,
+) -> Result<()> {
+    let ql_bytes = quicklook_path
+        .filter(|p| p.is_file())
+        .and_then(|p| fs::read(p).ok());
+    let html = render_accuracy_report_html(report, ql_bytes.as_deref())?;
+    fs::write(html_path, html)
+        .with_context(|| format!("failed to write {}", html_path.display()))?;
+    Ok(())
+}
+
+/// Render a 100% self-contained single-file HTML accuracy & provenance report with zero
+/// external CSS/JS/font/image dependencies (works offline and supports A4/PDF printing).
+pub fn render_accuracy_report_html(
+    r: &AccuracyReport,
+    quicklook_webp: Option<&[u8]>,
+) -> Result<String> {
+    let raw_json = serde_json::to_string_pretty(r)?.replace("</", "<\\/");
+
+    let grade = &r.reference_imagery.accuracy_grade;
+    let grade_tone = if grade.contains("优秀") {
+        "ok"
+    } else if grade.contains("良好") || grade.contains("合格") {
+        "info"
+    } else {
+        "warn"
+    };
+
+    let rmse_headline = match (
+        r.reference_imagery.rmse_after_m,
+        r.reference_imagery.rmse_after_px,
+    ) {
+        (Some(m), Some(px)) => format!("{m:.2} m ({px:.2} px)"),
+        _ => "星载原始 RPC".to_string(),
+    };
+
+    let rmse_reduction_badge = match (
+        r.reference_imagery.rmse_before_m,
+        r.reference_imagery.rmse_after_m,
+    ) {
+        (Some(b), Some(a)) if b > 1e-6 && a < b => {
+            let pct = ((b - a) / b * 100.0).clamp(0.0, 99.99);
+            format!("误差收敛 ↓ {pct:.1}%")
+        }
+        _ => {
+            if r.reference_imagery.coregistration_applied {
+                "已应用仿射补偿".to_string()
+            } else {
+                "未施加附加偏移".to_string()
+            }
+        }
+    };
+
+    let max_bar_m = r
+        .reference_imagery
+        .rmse_before_m
+        .unwrap_or(0.0)
+        .max(r.reference_imagery.rmse_after_m.unwrap_or(0.0))
+        .max(r.target_gsd_m * 3.0)
+        .max(1.0);
+    let before_bar_pct = r
+        .reference_imagery
+        .rmse_before_m
+        .map(|v| (v / max_bar_m * 100.0).clamp(2.0, 100.0))
+        .unwrap_or(0.0);
+    let after_bar_pct = r
+        .reference_imagery
+        .rmse_after_m
+        .map(|v| (v / max_bar_m * 100.0).clamp(1.5, 100.0))
+        .unwrap_or(0.0);
+    let gsd1_marker_pct = ((r.target_gsd_m / max_bar_m) * 100.0).clamp(1.0, 99.0);
+
+    let inlier_ratio_str = if r.reference_imagery.matched_tie_points > 0 {
+        format!(
+            "{:.1}%",
+            (r.reference_imagery.ransac_inliers as f64
+                / r.reference_imagery.matched_tie_points as f64)
+                * 100.0
+        )
+    } else {
+        "—".to_string()
+    };
+
+    // Resolve human-intuitive sea-level orthometric height (H) for primary display when geoid-converted,
+    // while keeping exact RPC ellipsoidal height (h = H + N) explicitly shown in the provenance table.
+    let resolved_orth: Option<(f64, f64, f64)> = match (
+        r.dem.orthometric_min_m,
+        r.dem.orthometric_max_m,
+        r.dem.orthometric_mean_m,
+    ) {
+        (Some(omin), Some(omax), Some(omean)) => Some((omin, omax, omean)),
+        _ if r.dem.geoid_corrected && r.dem.mean_geoid_undulation_m.is_some() => {
+            let n = r.dem.mean_geoid_undulation_m.unwrap_or(0.0);
+            Some((
+                r.dem.min_elevation_m - n,
+                r.dem.max_elevation_m - n,
+                r.dem.mean_elevation_m - n,
+            ))
+        }
+        _ => None,
+    };
+
+    let (disp_min, disp_max, disp_mean, disp_kind_label) = match resolved_orth {
+        Some((omin, omax, omean)) => (omin, omax, omean, "本景海拔（正高 H）"),
+        None => (
+            r.dem.min_elevation_m,
+            r.dem.max_elevation_m,
+            r.dem.mean_elevation_m,
+            "本景高程",
+        ),
+    };
+
+    let relief_m = (disp_max - disp_min).max(0.0);
+    let mean_elev_pct = if relief_m > 0.01 {
+        (((disp_mean - disp_min) / relief_m) * 100.0).clamp(0.0, 100.0)
+    } else {
+        50.0
+    };
+
+    let center_lon = 0.5 * (r.bbox_wgs84[0] + r.bbox_wgs84[2]);
+    let center_lat = 0.5 * (r.bbox_wgs84[1] + r.bbox_wgs84[3]);
+
+    let quicklook_block = if let Some(bytes) = quicklook_webp {
+        let b64 = base64_encode(bytes);
+        let kb = bytes.len() as f64 / 1024.0;
+        format!(
+            r#"<div class="ql-frame">
+  <div class="ql-compass ql-n">N {n:.4}°</div>
+  <div class="ql-mid">
+    <span class="ql-compass">W {w:.4}°</span>
+    <img class="ql-img" src="data:image/webp;base64,{b64}" alt="Orthorectified Quicklook" />
+    <span class="ql-compass">E {e:.4}°</span>
+  </div>
+  <div class="ql-compass ql-s">S {s:.4}° · 内嵌快视图 ({kb:.1} KB WebP)</div>
+</div>"#,
+            n = r.bbox_wgs84[3],
+            w = r.bbox_wgs84[0],
+            e = r.bbox_wgs84[2],
+            s = r.bbox_wgs84[1],
+        )
+    } else {
+        format!(
+            r#"<div class="ql-frame ql-empty">
+  <div class="ql-box-diagram">
+    <div>N {:.5}°</div>
+    <div class="ql-box-mid"><span>W {:.5}°</span><span>中心 ({:.4}°, {:.4}°)</span><span>E {:.5}°</span></div>
+    <div>S {:.5}°</div>
+  </div>
+</div>"#,
+            r.bbox_wgs84[3],
+            r.bbox_wgs84[0],
+            center_lon,
+            center_lat,
+            r.bbox_wgs84[2],
+            r.bbox_wgs84[1],
+        )
+    };
+
+    let coreg_chart_html = if let (Some(bm), Some(bp), Some(am), Some(ap)) = (
+        r.reference_imagery.rmse_before_m,
+        r.reference_imagery.rmse_before_px,
+        r.reference_imagery.rmse_after_m,
+        r.reference_imagery.rmse_after_px,
+    ) {
+        format!(
+            r#"<div class="rmse-panel">
+  <div class="rmse-head">
+    <strong>平面定位中误差（RMSE）对比</strong>
+    <span class="badge tone-{grade_tone}">{badge}</span>
+  </div>
+  <div class="bar-row">
+    <div class="bar-label"><span>校正前（原始 RPC）</span><span class="mono">{bm:.2} m / {bp:.2} px</span></div>
+    <div class="bar-track">
+      <div class="bar-fill bar-before" style="width:{before_bar_pct:.2}%"></div>
+      <div class="bar-marker" style="left:{gsd1_marker_pct:.2}%" title="1 GSD ({gsd:.2} m)"></div>
+    </div>
+  </div>
+  <div class="bar-row">
+    <div class="bar-label"><span>精校正后（RANSAC 仿射补偿）</span><span class="mono strong-ok">{am:.2} m / {ap:.2} px</span></div>
+    <div class="bar-track">
+      <div class="bar-fill bar-after" style="width:{after_bar_pct:.2}%"></div>
+      <div class="bar-marker" style="left:{gsd1_marker_pct:.2}%" title="1 GSD ({gsd:.2} m)"></div>
+    </div>
+  </div>
+  <div class="bar-legend">竖线基准：1 像元分辨率（1 GSD = <code class="mono">{gsd:.2} m</code>） · 候选点 <code class="mono">{cand}</code> → 同名匹配点 <code class="mono">{matched}</code> → RANSAC 内点 <code class="mono">{inliers}</code>（内点率 <code class="mono">{inlier_ratio}</code>）</div>
+</div>"#,
+            badge = escape_html(&rmse_reduction_badge),
+            gsd = r.target_gsd_m,
+            cand = r.reference_imagery.candidates_tested,
+            matched = r.reference_imagery.matched_tie_points,
+            inliers = r.reference_imagery.ransac_inliers,
+            inlier_ratio = inlier_ratio_str,
+        )
+    } else {
+        format!(
+            r#"<div class="callout warn">{notes}</div>"#,
+            notes = escape_html(&r.reference_imagery.notes)
+        )
+    };
+
+    let mut affine_rows = String::new();
+    if let Some(m) = r.reference_imagery.mss_affine {
+        let _ = writeln!(
+            affine_rows,
+            "<tr><td>多光谱（MSS）</td><td class=\"mono\">{:+.4}</td><td class=\"mono\">{:+.6e}</td><td class=\"mono\">{:+.6e}</td><td class=\"mono\">{:+.4}</td><td class=\"mono\">{:+.6e}</td><td class=\"mono\">{:+.6e}</td></tr>",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        );
+    }
+    if let Some(p) = r.reference_imagery.pan_affine {
+        let _ = writeln!(
+            affine_rows,
+            "<tr><td>全色（PAN）</td><td class=\"mono\">{:+.4}</td><td class=\"mono\">{:+.6e}</td><td class=\"mono\">{:+.6e}</td><td class=\"mono\">{:+.4}</td><td class=\"mono\">{:+.6e}</td><td class=\"mono\">{:+.6e}</td></tr>",
+            p[0], p[1], p[2], p[3], p[4], p[5]
+        );
+    }
+    let affine_table_html = if !affine_rows.is_empty() {
+        format!(
+            r#"<div class="sub-title">影像空间 RPC 仿射补偿系数（Δs = a₀ + a₁·s + a₂·l，Δl = b₀ + b₁·s + b₂·l）</div>
+<div class="table-wrap">
+  <table class="data-table compact">
+    <thead>
+      <tr><th>传感器通道</th><th>a₀ (px)</th><th>a₁</th><th>a₂</th><th>b₀ (px)</th><th>b₁</th><th>b₂</th></tr>
+    </thead>
+    <tbody>{affine_rows}</tbody>
+  </table>
+</div>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let dem_badge = if r.dem.used_external_dem {
+        r#"<span class="badge tone-ok">外部实测 DEM</span>"#
+    } else {
+        r#"<span class="badge tone-warn">常高程平面回退</span>"#
+    };
+
+    let ref_badge = if r.reference_imagery.coregistration_applied {
+        r#"<span class="badge tone-ok">自动精配准已生效</span>"#
+    } else if r.reference_imagery.used_reference_imagery {
+        r#"<span class="badge tone-warn">未收敛（保持原始 RPC）</span>"#
+    } else {
+        r#"<span class="badge tone-warn">未配置基准底图</span>"#
+    };
+
+    let total_secs = r.total_ms as f64 / 1000.0;
+    let total_mpix = (r.output_dimensions[0] as f64 * r.output_dimensions[1] as f64) / 1_000_000.0;
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>精度与溯源报告 · {scene_id}</title>
+  <style>
+    :root {{
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-2: #f0f4f8;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --accent-soft: rgba(9, 105, 218, 0.1);
+      --ok: #1a7f37;
+      --ok-soft: rgba(26, 127, 55, 0.12);
+      --warn: #9a6700;
+      --warn-soft: rgba(154, 103, 0, 0.13);
+      --before-bar: #cf222e;
+      --after-bar: #1a7f37;
+      --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
+    }}
+    html[data-theme="dark"] {{
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-2: #0b0f14;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.14);
+      --ok: #3fb950;
+      --ok-soft: rgba(63, 185, 80, 0.16);
+      --warn: #d29922;
+      --warn-soft: rgba(210, 153, 34, 0.18);
+      --before-bar: #f85149;
+      --after-bar: #3fb950;
+      --shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.55;
+    }}
+    .page {{
+      max-width: 1080px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }}
+    .mono {{
+      font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12.5px;
+    }}
+    .header-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      padding: 18px 22px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 14px;
+    }}
+    .brand-eyebrow {{
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }}
+    h1 {{
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1.3;
+    }}
+    .scene-sub {{
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 12.5px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+    }}
+    .toolbar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }}
+    .btn {{
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }}
+    .btn:hover {{ border-color: var(--accent); color: var(--accent); }}
+    .btn.primary {{
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }}
+    .btn.primary:hover {{ opacity: 0.92; color: #ffffff; }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }}
+    .badge.tone-ok {{ color: var(--ok); background: var(--ok-soft); border-color: transparent; }}
+    .badge.tone-info {{ color: var(--accent); background: var(--accent-soft); border-color: transparent; }}
+    .badge.tone-warn {{ color: var(--warn); background: var(--warn-soft); border-color: transparent; }}
+    .kpi-grid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }}
+    @media (max-width: 860px) {{
+      .kpi-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+    .kpi-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }}
+    .kpi-label {{ color: var(--muted); font-size: 12px; }}
+    .kpi-val {{ font-size: 16px; font-weight: 700; line-height: 1.35; word-break: break-word; }}
+    .kpi-foot {{ color: var(--muted); font-size: 11.5px; }}
+    .section-card {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }}
+    .section-head {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }}
+    .section-head h2 {{
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }}
+    .spatial-grid {{
+      display: grid;
+      grid-template-columns: minmax(260px, 360px) minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }}
+    @media (max-width: 820px) {{
+      .spatial-grid {{ grid-template-columns: 1fr; }}
+    }}
+    .ql-frame {{
+      border: 1px solid var(--border);
+      background:
+        linear-gradient(45deg, var(--surface-2) 25%, transparent 25%),
+        linear-gradient(-45deg, var(--surface-2) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, var(--surface-2) 75%),
+        linear-gradient(-45deg, transparent 75%, var(--surface-2) 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }}
+    .ql-mid {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+    }}
+    .ql-img {{
+      max-width: 100%;
+      max-height: 240px;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+      margin: 0 auto;
+    }}
+    .ql-compass {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }}
+    .ql-box-diagram {{
+      width: 100%;
+      padding: 28px 12px;
+      text-align: center;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }}
+    .ql-box-mid {{ display: flex; justify-content: space-between; gap: 8px; }}
+    .table-wrap {{ width: 100%; overflow-x: auto; }}
+    .data-table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }}
+    .data-table th,
+    .data-table td {{
+      padding: 8px 11px;
+      border: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }}
+    .data-table th {{
+      background: var(--surface-2);
+      font-weight: 600;
+      width: 32%;
+      color: var(--muted);
+    }}
+    .data-table.compact th {{ width: auto; }}
+    .rmse-panel {{
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }}
+    .rmse-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }}
+    .bar-row {{ display: flex; flex-direction: column; gap: 4px; }}
+    .bar-label {{
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+    }}
+    .strong-ok {{ color: var(--ok); font-weight: 700; }}
+    .bar-track {{
+      position: relative;
+      height: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }}
+    .bar-fill {{ height: 100%; }}
+    .bar-before {{ background: var(--before-bar); opacity: 0.78; }}
+    .bar-after {{ background: var(--after-bar); }}
+    .bar-marker {{
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--accent);
+    }}
+    .bar-legend {{ font-size: 12px; color: var(--muted); }}
+    .elev-meter {{
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }}
+    .elev-bar {{
+      position: relative;
+      height: 10px;
+      background: linear-gradient(90deg, #2da44e 0%, #d29922 60%, #cf222e 100%);
+      opacity: 0.85;
+    }}
+    .elev-pin {{
+      position: absolute;
+      top: -3px;
+      bottom: -3px;
+      width: 3px;
+      background: var(--text);
+    }}
+    .elev-labels {{
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .callout {{
+      padding: 10px 14px;
+      border-left: 3px solid var(--accent);
+      background: var(--surface-2);
+      font-size: 12.8px;
+      color: var(--text);
+    }}
+    .callout.warn {{ border-left-color: var(--warn); }}
+    .sub-title {{ font-size: 13px; font-weight: 600; color: var(--muted); margin-top: 2px; }}
+    details.raw-json {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 12px 18px;
+    }}
+    details.raw-json summary {{
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13.5px;
+      user-select: none;
+    }}
+    pre.json-view {{
+      margin: 12px 0 0;
+      padding: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      max-height: 420px;
+    }}
+    @media print {{
+      body {{ background: #ffffff; padding: 0; font-size: 12px; }}
+      .no-print {{ display: none !important; }}
+      .header-card, .kpi-card, .section-card, details.raw-json {{
+        box-shadow: none;
+        break-inside: avoid;
+      }}
+    }}
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="header-card">
+      <div>
+        <div class="brand-eyebrow">Cangling Spatial Data Engine · 几何精度与溯源报告</div>
+        <h1 class="mono">{scene_id}</h1>
+        <div class="scene-sub">
+          <span>卫星 / 载荷：<strong>{sat} / {sensor}</strong></span>
+          <span>成像时间（UTC）：<span class="mono">{acq}</span></span>
+          <span>报告生成（UTC）：<span class="mono">{gen_at}</span></span>
+        </div>
+      </div>
+      <div class="toolbar no-print">
+        <button type="button" class="btn" id="btn-toggle-theme">深/浅色切换</button>
+        <button type="button" class="btn" id="btn-copy-json">复制 JSON</button>
+        <button type="button" class="btn" id="btn-dl-json">下载 JSON</button>
+        <button type="button" class="btn primary" id="btn-print">打印 / 导出 PDF</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <span class="kpi-label">几何定位精度等级</span>
+        <span class="kpi-val"><span class="badge tone-{grade_tone}">{grade_html}</span></span>
+        <span class="kpi-foot mono">残差：{rmse_headline_html}</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">目标空间参考 / 分辨率</span>
+        <span class="kpi-val mono">{target_crs} · {gsd:.2} m</span>
+        <span class="kpi-foot mono">{w} × {h} × {bands}（{mpix:.1} MP）</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">地形高程模型（DEM）</span>
+        <span class="kpi-val">{dem_short}</span>
+        <span class="kpi-foot mono">{disp_kind_label} {disp_min:.1} ~ {disp_max:.1} m（均值 {disp_mean:.1} m）</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">计算引擎与覆盖面积</span>
+        <span class="kpi-val mono">{area:.2} km²</span>
+        <span class="kpi-foot">{backend} · {secs:.2} s</span>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-head">
+        <h2>1. 输出影像与空间覆盖概览</h2>
+        <span class="badge tone-info">{target_crs}</span>
+      </div>
+      <div class="spatial-grid">
+        {quicklook_block}
+        <div class="table-wrap">
+          <table class="data-table">
+            <tbody>
+              <tr><th>景标识（Scene ID）</th><td class="mono">{scene_id}</td></tr>
+              <tr><th>目标空间参考系（CRS）</th><td class="mono">{target_crs} (EPSG:{epsg})</td></tr>
+              <tr><th>目标地面采样间隔（GSD）</th><td class="mono">{gsd:.2} m</td></tr>
+              <tr><th>输出栅格维度（宽 × 高 × 波段）</th><td class="mono">{w} × {h} × {bands} px</td></tr>
+              <tr><th>椭球真实覆盖面积</th><td class="mono">{area:.2} km²</td></tr>
+              <tr><th>WGS84 包络框 [W, S, E, N]</th><td class="mono">[{b0:.6}, {b1:.6}, {b2:.6}, {b3:.6}]</td></tr>
+              <tr><th>场景几何中心（Lon, Lat）</th><td class="mono">({center_lon:.6}°, {center_lat:.6}°)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-head">
+        <h2>2. 基准参考影像与几何精校正精度</h2>
+        {ref_badge}
+      </div>
+      {coreg_chart_html}
+      <div class="table-wrap">
+        <table class="data-table">
+          <tbody>
+            <tr><th>基准参考底图名称</th><td class="mono">{ref_name}</td></tr>
+            <tr><th>基准底图坐标系 / 分辨率</th><td class="mono">{ref_crs} / {ref_res}</td></tr>
+            <tr><th>同名点匹配步长</th><td class="mono">{match_step}</td></tr>
+            <tr><th>RANSAC 控制点筛选</th><td class="mono">候选 {cand} → 匹配 {matched} → 内点 {inliers}（内点率 {inlier_ratio}）</td></tr>
+            <tr><th>几何精度综合评级</th><td><span class="badge tone-{grade_tone}">{grade_html}</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      {affine_table_html}
+      <div class="callout">{ref_notes}</div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-head">
+        <h2>3. 数字高程模型（DEM）溯源与本景覆盖区地形剖面</h2>
+        {dem_badge}
+      </div>
+      <div class="elev-meter">
+        <div class="elev-labels">
+          <span>本景最低海拔（正高 H）：<strong class="mono">{disp_min:.1} m</strong></span>
+          <span>本景平均海拔：<strong class="mono">{disp_mean:.1} m</strong>（本景局部高差 ΔH = <span class="mono">{relief_m:.1} m</span>）</span>
+          <span>本景最高海拔（正高 H）：<strong class="mono">{disp_max:.1} m</strong></span>
+        </div>
+        <div class="elev-bar">
+          <div class="elev-pin" style="left:{mean_elev_pct:.2}%" title="本景平均海拔 {disp_mean:.1} m"></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <tbody>
+            <tr><th>高程数据源名称</th><td class="mono">{dem_name}</td></tr>
+            <tr><th>DEM 原始坐标系 / 分辨率</th><td class="mono">{dem_crs} / {dem_res}</td></tr>
+            <tr><th>本景覆盖区海拔高程（正高 H）</th><td class="mono">{dem_orth_row_html}</td></tr>
+            <tr><th>RPC 归算椭球高范围（h = H + N）</th><td class="mono">{dem_ellip_row_html}</td></tr>
+            <tr><th>本景局部裁剪采样网格</th><td class="mono">{dem_w} × {dem_h}（仅统计当前景 {area:.1} km² 覆盖窗口，有效覆盖 {dem_cov_html}）</td></tr>
+            <tr><th>无值区回退椭球高</th><td class="mono">{dem_fb:.1} m</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout">{dem_notes}</div>
+    </section>
+
+    <section class="section-card">
+      <div class="section-head">
+        <h2>4. 融合、辐射增强与流水线参数</h2>
+        <span class="mono" style="color:var(--muted)">{processor}</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <tbody>
+            <tr><th>全色锐化融合算法（Pan-Sharpening）</th><td class="mono">{pan_mode:?}</td></tr>
+            <tr><th>大气去雾与辐射增强（Radiometric）</th><td class="mono">{rad_mode:?}</td></tr>
+            <tr><th>COG 瓦片压缩编码</th><td class="mono">{cog_comp:?}（输出真彩色 Visual COG：{emit_vis}）</td></tr>
+            <tr><th>执行硬件计算后端</th><td class="mono">{backend}</td></tr>
+            <tr><th>端到端处理总耗时</th><td class="mono">{secs:.2} s（{total_ms} ms）</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <details class="raw-json">
+      <summary>5. 内嵌结构化溯源元数据（JSON 原始载荷）</summary>
+      <pre class="json-view mono" id="json-preview"></pre>
+    </details>
+  </main>
+
+  <script id="accuracy-report-data" type="application/json">{raw_json}</script>
+  <script>
+    (function () {{
+      var root = document.documentElement;
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {{
+        root.setAttribute("data-theme", "dark");
+      }}
+      var rawEl = document.getElementById("accuracy-report-data");
+      var rawText = rawEl ? rawEl.textContent : "{{}}";
+      var pre = document.getElementById("json-preview");
+      if (pre) pre.textContent = rawText;
+
+      var btnTheme = document.getElementById("btn-toggle-theme");
+      if (btnTheme) {{
+        btnTheme.addEventListener("click", function () {{
+          var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+          root.setAttribute("data-theme", next);
+        }});
+      }}
+
+      var btnPrint = document.getElementById("btn-print");
+      if (btnPrint) {{
+        btnPrint.addEventListener("click", function () {{ window.print(); }});
+      }}
+
+      var btnCopy = document.getElementById("btn-copy-json");
+      if (btnCopy && navigator.clipboard) {{
+        btnCopy.addEventListener("click", function () {{
+          navigator.clipboard.writeText(rawText).then(function () {{
+            var old = btnCopy.textContent;
+            btnCopy.textContent = "已复制 ✓";
+            setTimeout(function () {{ btnCopy.textContent = old; }}, 1500);
+          }});
+        }});
+      }}
+
+      var btnDl = document.getElementById("btn-dl-json");
+      if (btnDl) {{
+        btnDl.addEventListener("click", function () {{
+          var blob = new Blob([rawText], {{ type: "application/json;charset=utf-8" }});
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = "{scene_id_attr}_accuracy_report.json";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(function () {{ URL.revokeObjectURL(url); }}, 1000);
+        }});
+      }}
+    }})();
+  </script>
+</body>
+</html>
+"#,
+        scene_id = escape_html(&r.scene_id),
+        scene_id_attr = escape_html(&r.scene_id),
+        sat = escape_html(&r.satellite_id),
+        sensor = escape_html(&r.sensor_id),
+        acq = escape_html(&r.acquisition_time),
+        gen_at = escape_html(&r.generated_at),
+        grade_tone = grade_tone,
+        grade_html = escape_html(grade),
+        rmse_headline_html = escape_html(&rmse_headline),
+        target_crs = escape_html(&r.target_crs),
+        epsg = r.target_epsg,
+        gsd = r.target_gsd_m,
+        w = r.output_dimensions[0],
+        h = r.output_dimensions[1],
+        bands = r.output_dimensions[2],
+        mpix = total_mpix,
+        dem_short = if r.dem.used_external_dem {
+            escape_html(&r.dem.source_name)
+        } else {
+            "常高程平面".to_string()
+        },
+        disp_kind_label = escape_html(disp_kind_label),
+        disp_min = disp_min,
+        disp_max = disp_max,
+        disp_mean = disp_mean,
+        area = r.area_km2,
+        backend = escape_html(&r.compute_backend_used),
+        secs = total_secs,
+        total_ms = r.total_ms,
+        quicklook_block = quicklook_block,
+        b0 = r.bbox_wgs84[0],
+        b1 = r.bbox_wgs84[1],
+        b2 = r.bbox_wgs84[2],
+        b3 = r.bbox_wgs84[3],
+        center_lon = center_lon,
+        center_lat = center_lat,
+        ref_badge = ref_badge,
+        coreg_chart_html = coreg_chart_html,
+        ref_name = escape_html(&r.reference_imagery.source_name),
+        ref_crs = escape_html(r.reference_imagery.source_crs.as_deref().unwrap_or("—")),
+        ref_res = r
+            .reference_imagery
+            .resolution_m
+            .map(|v| format!("{v:.2} m"))
+            .unwrap_or_else(|| "—".to_string()),
+        match_step = r
+            .reference_imagery
+            .match_step_m
+            .map(|v| format!("{v:.1} m"))
+            .unwrap_or_else(|| "—".to_string()),
+        cand = r.reference_imagery.candidates_tested,
+        matched = r.reference_imagery.matched_tie_points,
+        inliers = r.reference_imagery.ransac_inliers,
+        inlier_ratio = inlier_ratio_str,
+        affine_table_html = affine_table_html,
+        ref_notes = escape_html(&r.reference_imagery.notes),
+        dem_badge = dem_badge,
+        relief_m = relief_m,
+        mean_elev_pct = mean_elev_pct,
+        dem_name = escape_html(&r.dem.source_name),
+        dem_crs = escape_html(r.dem.source_crs.as_deref().unwrap_or("—")),
+        dem_res = r
+            .dem
+            .resolution_m
+            .map(|v| format!("{v:.2} m"))
+            .unwrap_or_else(|| "—".to_string()),
+        dem_orth_row_html = escape_html(&match resolved_orth {
+            Some((omin, omax, omean)) => format!(
+                "{:.1} ~ {:.1} m（平均海拔 {:.1} m，本景高差 ΔH = {:.1} m）",
+                omin,
+                omax,
+                omean,
+                (omax - omin).max(0.0)
+            ),
+            None if r.dem.used_external_dem => format!(
+                "{:.1} ~ {:.1} m（均值 {:.1} m · 未启用大地水准面转换）",
+                r.dem.min_elevation_m, r.dem.max_elevation_m, r.dem.mean_elevation_m
+            ),
+            None => format!("常高程面 {:.1} m", r.dem.fallback_height_m),
+        }),
+        dem_ellip_row_html = escape_html(&if let Some(n_m) = r.dem.mean_geoid_undulation_m {
+            format!(
+                "{:.1} ~ {:.1} m（平均椭球高 {:.1} m · {}，景内平均差距 N = {:+.2} m）",
+                r.dem.min_elevation_m,
+                r.dem.max_elevation_m,
+                r.dem.mean_elevation_m,
+                if r.dem.vertical_datum.is_empty() {
+                    "WGS84/CGCS2000 椭球高"
+                } else {
+                    &r.dem.vertical_datum
+                },
+                n_m
+            )
+        } else {
+            format!(
+                "{:.1} ~ {:.1} m（均值 {:.1} m · {}）",
+                r.dem.min_elevation_m,
+                r.dem.max_elevation_m,
+                r.dem.mean_elevation_m,
+                if r.dem.vertical_datum.is_empty() {
+                    "WGS84/CGCS2000 椭球高"
+                } else {
+                    &r.dem.vertical_datum
+                }
+            )
+        }),
+        dem_w = r.dem.grid_size[0],
+        dem_h = r.dem.grid_size[1],
+        dem_cov_html = r
+            .dem
+            .valid_coverage_pct
+            .map(|v| format!("{v:.1}%"))
+            .unwrap_or_else(|| "—".to_string()),
+        dem_fb = r.dem.fallback_height_m,
+        dem_notes = escape_html(&r.dem.notes),
+        processor = escape_html(&r.processor),
+        pan_mode = r.pan_sharpen_mode,
+        rad_mode = r.radiometric_mode,
+        cog_comp = r.cog_compression,
+        emit_vis = if r.emit_visual_cog { "是" } else { "否" },
+        raw_json = raw_json,
+    );
+
+    Ok(html)
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn classify_accuracy_grade(coreg: &CoregistrationReport, target_gsd_m: f64) -> String {

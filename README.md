@@ -54,8 +54,9 @@ cangling-data
 | `GF_WORKER_ONCE` | `--once` | `false`（设为 `true` 时处理单任务后退出） |
 | `GF_INPUT` | `-i, --input` | 输入原始景目录、`.tar.gz`/`.zip` 压缩包，或 `s3://<bucket>/<key_or_prefix>` |
 | `GF_OUTPUT_DIR` | `-o, --output-dir` | 预处理产物输出目录（本地路径或 `s3://<bucket>/<prefix>`） |
-| `GF_DEFAULT_DEM` | `--dem` / `--default-dem` | 默认 DEM 高程 GeoTIFF 路径（本地路径或 `s3://<bucket>/<key>`） |
-| `GF_DEFAULT_REF_RASTER` | `--ref-raster` / `--default-ref-raster` | 默认参考正射底图 DOM GeoTIFF 路径（本地路径或 `s3://<bucket>/<key>`） |
+| `CANGLING_BASE_DATA_DIR` | `--base-data-dir` | 外部基础空间数据卷路径（兼容别名 `GF_BASE_DATA_DIR`，容器内默认 `/cangling-base-data`，自动发现 `dem/`、`geoid/` 与 `ref/`） |
+| `GF_DEFAULT_DEM` | `--dem` / `--default-dem` | 覆盖单幅 DEM 高程 GeoTIFF/VRT 路径（本地路径或 `s3://<bucket>/<key>`；未指定时自动从 `CANGLING_BASE_DATA_DIR` 按景 `bbox` 优选） |
+| `GF_DEFAULT_REF_RASTER` | `--ref-raster` / `--default-ref-raster` | 覆盖参考正射底图 DOM GeoTIFF/VRT 路径（本地路径或 `s3://<bucket>/<key>`；未指定时自动从 `CANGLING_BASE_DATA_DIR/ref` 匹配重叠度与最优分辨率底图） |
 | `GF_COMPUTE_DEVICE` | `--device` | `auto` \| `gpu` \| `cpu` |
 | `GF_PAN_SHARPEN` | `--pan-sharpen` | `gram-schmidt` \| `brovey` \| `none` |
 | `GF_RADIOMETRIC` | `--radiometric` | `auto-dos` \| `linear-percentile` \| `none` |
@@ -115,9 +116,12 @@ cangling-data
   ```bash
   DOCKER_BUILDKIT=1 docker build -t harbor.cangling.cn:22002/cangling/cangling-data:latest .
   ```
-- 使用 Docker 进行单景或目录批处理（挂载 GPU 与数据卷）：
+- 使用 Docker 进行单景或目录批处理（挂载 GPU、外部基础数据卷 `cangling-base-data` 与业务数据卷）：
   ```bash
-  docker run --rm --gpus all -v /data:/data harbor.cangling.cn:22002/cangling/cangling-data:latest run \
+  docker run --rm --gpus all \
+    -v /zjs/satway/cangling-base-data:/cangling-base-data:ro \
+    -v /data:/data \
+    harbor.cangling.cn:22002/cangling/cangling-data:latest run \
     -i /data/raw_batch \
     -o /data/out_batch \
     --target-crs EPSG:4490 \

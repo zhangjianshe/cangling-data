@@ -345,35 +345,37 @@ pub fn process_tile_cpu(
                     continue;
                 };
 
-                if fusion.mode != PanSharpenMode::None
-                    && let Some((pan_rpc, pan_win)) = pan_rpc_and_win
-                {
+                if fusion.mode != PanSharpenMode::None {
+                    let Some((pan_rpc, pan_win)) = pan_rpc_and_win else {
+                        continue;
+                    };
                     let (ps, pl) = pan_rpc.ground_to_image(lon, lat, h_dem);
                     let local_px = ps - pan_win.x0 as f64;
                     let local_py = pl - pan_win.y0 as f64;
-                    if let Some(pan_val) = sample_pan_bicubic_cpu(pan_win, local_px, local_py) {
-                        let p_syn = (fusion.intercept as f64
-                            + fusion.syn_weights[0] as f64 * vals[0]
-                            + fusion.syn_weights[1] as f64 * vals[1]
-                            + fusion.syn_weights[2] as f64 * vals[2]
-                            + fusion.syn_weights[3] as f64 * vals[3])
-                            .max(1.0);
+                    let Some(pan_val) = sample_pan_bicubic_cpu(pan_win, local_px, local_py) else {
+                        continue;
+                    };
+                    let p_syn = (fusion.intercept as f64
+                        + fusion.syn_weights[0] as f64 * vals[0]
+                        + fusion.syn_weights[1] as f64 * vals[1]
+                        + fusion.syn_weights[2] as f64 * vals[2]
+                        + fusion.syn_weights[3] as f64 * vals[3])
+                        .max(1.0);
 
-                        match fusion.mode {
-                            PanSharpenMode::GramSchmidt => {
-                                let delta = (pan_val - p_syn).clamp(-0.65 * p_syn, 1.65 * p_syn);
-                                for (val, &gain) in vals.iter_mut().zip(fusion.gs_gains.iter()) {
-                                    *val += gain as f64 * delta;
-                                }
+                    match fusion.mode {
+                        PanSharpenMode::GramSchmidt => {
+                            let delta = (pan_val - p_syn).clamp(-0.65 * p_syn, 1.65 * p_syn);
+                            for (val, &gain) in vals.iter_mut().zip(fusion.gs_gains.iter()) {
+                                *val += gain as f64 * delta;
                             }
-                            PanSharpenMode::Brovey => {
-                                let ratio = (pan_val / p_syn).clamp(0.35, 2.60);
-                                for v in &mut vals {
-                                    *v *= ratio;
-                                }
-                            }
-                            PanSharpenMode::None => {}
                         }
+                        PanSharpenMode::Brovey => {
+                            let ratio = (pan_val / p_syn).clamp(0.35, 2.60);
+                            for v in &mut vals {
+                                *v *= ratio;
+                            }
+                        }
+                        PanSharpenMode::None => {}
                     }
                 }
 
@@ -626,20 +628,45 @@ pub fn downsample_u16_4ch_2x_cpu(
     (dst_w, dst_h, out)
 }
 
+pub fn count_pyramid_steps_after_level1(mut w: usize, mut h: usize) -> usize {
+    let mut steps = 0usize;
+    while w.max(h) > 256 {
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+        steps += 1;
+    }
+    steps
+}
+
 pub fn build_u16_4ch_pyramid_from_level1_cpu(level1: PyramidLevel<u16>) -> Vec<PyramidLevel<u16>> {
+    build_u16_4ch_pyramid_from_level1_cpu_with_progress(level1, |_, _, _, _, _| {})
+}
+
+pub fn build_u16_4ch_pyramid_from_level1_cpu_with_progress<F>(
+    level1: PyramidLevel<u16>,
+    mut on_level: F,
+) -> Vec<PyramidLevel<u16>>
+where
+    F: FnMut(usize, usize, i32, usize, usize),
+{
+    let total_steps = count_pyramid_steps_after_level1(level1.width, level1.height);
     let mut levels = vec![level1];
+    let mut step_idx = 0usize;
     while {
         let last = levels.last().unwrap();
         last.width.max(last.height) > 256
     } {
         let prev = levels.last().unwrap();
+        let next_factor = prev.factor * 2;
         let (nw, nh, npx) = downsample_u16_4ch_2x_cpu(&prev.pixels, prev.width, prev.height);
         levels.push(PyramidLevel {
-            factor: prev.factor * 2,
+            factor: next_factor,
             width: nw,
             height: nh,
             pixels: npx,
         });
+        step_idx += 1;
+        on_level(step_idx, total_steps.max(step_idx), next_factor, nw, nh);
     }
     levels
 }
@@ -696,19 +723,34 @@ pub fn downsample_rgba8_2x_cpu(
 }
 
 pub fn build_rgba8_pyramid_from_level1_cpu(level1: PyramidLevel<u8>) -> Vec<PyramidLevel<u8>> {
+    build_rgba8_pyramid_from_level1_cpu_with_progress(level1, |_, _, _, _, _| {})
+}
+
+pub fn build_rgba8_pyramid_from_level1_cpu_with_progress<F>(
+    level1: PyramidLevel<u8>,
+    mut on_level: F,
+) -> Vec<PyramidLevel<u8>>
+where
+    F: FnMut(usize, usize, i32, usize, usize),
+{
+    let total_steps = count_pyramid_steps_after_level1(level1.width, level1.height);
     let mut levels = vec![level1];
+    let mut step_idx = 0usize;
     while {
         let last = levels.last().unwrap();
         last.width.max(last.height) > 256
     } {
         let prev = levels.last().unwrap();
+        let next_factor = prev.factor * 2;
         let (nw, nh, npx) = downsample_rgba8_2x_cpu(&prev.pixels, prev.width, prev.height);
         levels.push(PyramidLevel {
-            factor: prev.factor * 2,
+            factor: next_factor,
             width: nw,
             height: nh,
             pixels: npx,
         });
+        step_idx += 1;
+        on_level(step_idx, total_steps.max(step_idx), next_factor, nw, nh);
     }
     levels
 }

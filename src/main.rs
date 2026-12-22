@@ -5,6 +5,7 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
+use cangling_data::base_data::set_base_data_dir_override;
 use cangling_data::batch::{
     BatchOptions, resolve_batch_inputs, run_batch_pipeline_with_remote_existing,
 };
@@ -28,6 +29,10 @@ struct Cli {
     /// Log level filter (`trace` | `debug` | `info` | `warn` | `error`; falls back to `RUST_LOG`)
     #[arg(long, global = true, env = "GF_LOG_LEVEL")]
     log_level: Option<String>,
+
+    /// External base geospatial data directory (`dem/`, `geoid/`, `ref/`; also reads `GF_BASE_DATA_DIR`, container default `/cangling-base-data`)
+    #[arg(long, global = true, env = "CANGLING_BASE_DATA_DIR")]
+    base_data_dir: Option<PathBuf>,
 
     /// Optional execution mode when invoked without a subcommand (`worker` | `run` | `devices` | `probe` | `gen-sample`)
     #[arg(long, env = "GF_MODE")]
@@ -348,6 +353,11 @@ fn build_command_from_env(explicit_mode: Option<&str>) -> Result<Option<Commands
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(ref base_dir) = cli.base_data_dir {
+        set_base_data_dir_override(Some(base_dir.clone()));
+    } else if let Some(alias_dir) = first_non_empty_env(&["GF_BASE_DATA_DIR"]) {
+        set_base_data_dir_override(Some(PathBuf::from(alias_dir)));
+    }
 
     let Some(command) = (match cli.command {
         Some(cmd) => Some(cmd),
@@ -698,6 +708,10 @@ async fn main() -> Result<()> {
                         (
                             "quicklook".to_string(),
                             serde_json::json!(format_out_file("quicklook.webp")?),
+                        ),
+                        (
+                            "accuracy_report_html".to_string(),
+                            serde_json::json!(format_out_file("accuracy_report.html")?),
                         ),
                         (
                             "accuracy_report".to_string(),

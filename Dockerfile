@@ -2,10 +2,10 @@
 # Multi-stage Dockerfile for cangling-data (amd64 & arm64, based on cangling gdal-base)
 # Local build:
 #   DOCKER_BUILDKIT=1 docker build -t harbor.cangling.cn:22002/cangling/cangling-data:latest .
-# Run single/batch preprocessing:
-#   docker run --rm --gpus all -v /data:/data harbor.cangling.cn:22002/cangling/cangling-data:latest run -i /data/raw -o /data/out --target-crs EPSG:4490
+# Run single/batch preprocessing (mount external base data volume for 30m DEM, EGM2008 geoid & reference DOM):
+#   docker run --rm --gpus all -v /zjs/satway/cangling-base-data:/cangling-base-data:ro -v /data:/data harbor.cangling.cn:22002/cangling/cangling-data:latest run -i /data/raw -o /data/out --target-crs EPSG:4490
 # Run as distributed worker:
-#   docker run -d --gpus all -e GF_COORDINATOR_URL=http://catalog:7605 -e GF_WORKER_AUTH_TOKEN=... harbor.cangling.cn:22002/cangling/cangling-data:latest
+#   docker run -d --gpus all -v /zjs/satway/cangling-base-data:/cangling-base-data:ro -e GF_COORDINATOR_URL=http://catalog:7605 -e GF_WORKER_AUTH_TOKEN=... harbor.cangling.cn:22002/cangling/cangling-data:latest
 
 ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37
 FROM ${GDAL_BASE_IMAGE} AS builder
@@ -57,17 +57,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libvulkan1 \
     mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/work /data
+    && mkdir -p /app/work /data /cangling-base-data
 
 COPY --from=builder /usr/local/bin/cangling-data /usr/local/bin/cangling-data
 
 ENV GF_WORKER_DIR=/app/work \
+    CANGLING_BASE_DATA_DIR=/cangling-base-data \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 
 USER root
 WORKDIR /app
-VOLUME ["/data", "/app/work"]
+VOLUME ["/data", "/app/work", "/cangling-base-data"]
 
 ENTRYPOINT ["cangling-data"]
 CMD []
