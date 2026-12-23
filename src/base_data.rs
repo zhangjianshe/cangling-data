@@ -157,8 +157,14 @@ impl BaseDataRegistry {
         ordered
     }
 
+    /// Returns `true` if `<base>/ref/` contains at least one `.vrt`/`.tif` reference dataset.
+    pub fn has_any_ref_rasters(&self) -> bool {
+        let ref_root = self.root_dir.join("ref");
+        ref_root.is_dir() && !scan_rasters_prefer_vrt(&ref_root, 2).is_empty()
+    }
+
     /// Select the highest-quality overlapping reference orthophoto from `<base>/ref/` for `scene_bbox`.
-    /// Requires at least 15% spatial overlap with the scene bounding box, ranking candidates by
+    /// Requires at least 5% spatial overlap with the scene bounding box, ranking candidates by
     /// effective spatial coverage and finest ground resolution (GSD).
     pub fn select_best_ref_raster(&self, scene_bbox: [f64; 4]) -> Option<PathBuf> {
         let ref_root = self.root_dir.join("ref");
@@ -173,7 +179,7 @@ impl BaseDataRegistry {
             .filter_map(|info| {
                 let inter = bbox_intersection_area_deg2(info.bbox_wgs84, scene_bbox);
                 let ratio = (inter / scene_area).clamp(0.0, 1.0);
-                if ratio >= 0.15 {
+                if ratio >= 0.05 {
                     Some((info, ratio))
                 } else {
                     None

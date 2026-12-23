@@ -7,7 +7,7 @@ use chrono::Utc;
 use gdal::Dataset;
 use serde::{Deserialize, Serialize};
 
-use crate::coregister::CoregistrationReport;
+use crate::coregister::{CoregistrationDiagnostics, CoregistrationReport};
 use crate::dem::DemGrid;
 use crate::kernel_types::{CogCompression, OrthoGridSpec, PanSharpenMode};
 use crate::radiometric::RadiometricMode;
@@ -62,6 +62,12 @@ pub struct ReferenceImageryProvenance {
     pub rmse_after_m: Option<f64>,
     pub mss_affine: Option<[f64; 6]>,
     pub pan_affine: Option<[f64; 6]>,
+    #[serde(default)]
+    pub transform_model: Option<String>,
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub diagnostics: Option<CoregistrationDiagnostics>,
     pub accuracy_grade: String,
     pub notes: String,
 }
@@ -103,6 +109,7 @@ pub struct AccuracyReportInput<'a> {
     pub dem_path: Option<&'a Path>,
     pub ref_raster_path: Option<&'a Path>,
     pub coregistration: Option<&'a CoregistrationReport>,
+    pub ref_skip_reason: Option<&'a str>,
     pub pan_sharpen_mode: PanSharpenMode,
     pub radiometric_mode: RadiometricMode,
     pub cog_compression: CogCompression,
@@ -245,11 +252,32 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 .unwrap_or_else(|| path.display().to_string());
             let (source_crs, resolution_m) = probe_raster_crs_and_gsd(path, center_lat);
             let grade = classify_accuracy_grade(coreg, inp.grid.target_gsd_m);
+            let skip_reason = if coreg.applied {
+                None
+            } else {
+                coreg.skip_reason.clone().or_else(|| {
+                    inp.ref_skip_reason.map(ToString::to_string).or_else(|| {
+                        Some(format!(
+                            "自动配准提取到 {} 个匹配点、{} 个 RANSAC 一致内点，低于安全启用阈值 4 个，已保持星载原始 RPC 定位。",
+                            coreg.matched_tie_points, coreg.ransac_inliers
+                        ))
+                    })
+                })
+            };
             let notes = if coreg.applied {
+                let model_desc = if coreg.diagnostics.transform_model == "rigid_translation_2p" {
+                    format!(
+                        "（因有效陆地纹理集中于局部区域，景内低纹理水体/平坦区占 {:.1}%，已自动启用稳健 2 参数刚性平移模型防止远场外推畸变）",
+                        coreg.diagnostics.low_texture_ratio_pct
+                    )
+                } else {
+                    "（全域空间分布充足，启用 6 参数影像空间仿射补偿模型）".to_string()
+                };
                 format!(
-                    "已基于基准参考影像自动提取 {} 个同名控制点并经 RANSAC 剔除粗差（保留 {} 个内点），应用影像空间仿射补偿后平面中误差由 {:.2} m（{:.2} px）收敛至 {:.2} m（{:.2} px）。",
+                    "已基于基准参考影像自动提取 {} 个同名控制点并经 RANSAC 剔除粗差（保留 {} 个内点）{}，校正后平面定位中误差由 {:.2} m（{:.2} px）收敛至 {:.2} m（{:.2} px）。",
                     coreg.matched_tie_points,
                     coreg.ransac_inliers,
+                    model_desc,
                     coreg.rmse_before_m,
                     coreg.rmse_before_px,
                     coreg.rmse_after_m,
@@ -257,8 +285,16 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 )
             } else {
                 format!(
-                    "已尝试与基准参考影像进行自动配准（候选点 {} / 匹配点 {} / 内点 {}），因有效控制点不足或残差未收敛，本次保持星载原始 RPC 定位未施加仿射偏移。",
-                    coreg.candidates_tested, coreg.matched_tie_points, coreg.ransac_inliers
+                    "配准筛选漏斗统计：全域预筛 {} 点 → 有效幅宽内 {} 点（低纹理水体/云雪平坦区剔除 {} 点，占 {:.1}%）→ 送入 ZNCC 搜索 {} 点（相关性不足剔除 {} 点、主旁瓣比不足剔除 {} 点）→ 显著同名匹配 {} 点 → RANSAC 一致内点 {} 点。",
+                    coreg.diagnostics.survey_grid_points,
+                    coreg.diagnostics.in_swath_valid_points,
+                    coreg.diagnostics.low_texture_water_or_flat,
+                    coreg.diagnostics.low_texture_ratio_pct,
+                    coreg.candidates_tested,
+                    coreg.diagnostics.low_zncc_rejected,
+                    coreg.diagnostics.low_psr_rejected,
+                    coreg.matched_tie_points,
+                    coreg.ransac_inliers,
                 )
             };
             ReferenceImageryProvenance {
@@ -272,11 +308,11 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 candidates_tested: coreg.candidates_tested,
                 matched_tie_points: coreg.matched_tie_points,
                 ransac_inliers: coreg.ransac_inliers,
-                rmse_before_px: Some(round3(coreg.rmse_before_px)),
-                rmse_after_px: Some(round3(coreg.rmse_after_px)),
-                rmse_before_m: Some(round2(coreg.rmse_before_m)),
-                rmse_after_m: Some(round2(coreg.rmse_after_m)),
-                mss_affine: Some([
+                rmse_before_px: coreg.applied.then(|| round3(coreg.rmse_before_px)),
+                rmse_after_px: coreg.applied.then(|| round3(coreg.rmse_after_px)),
+                rmse_before_m: coreg.applied.then(|| round2(coreg.rmse_before_m)),
+                rmse_after_m: coreg.applied.then(|| round2(coreg.rmse_after_m)),
+                mss_affine: coreg.applied.then_some([
                     coreg.mss_affine.a0,
                     coreg.mss_affine.a1,
                     coreg.mss_affine.a2,
@@ -284,9 +320,16 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                     coreg.mss_affine.b1,
                     coreg.mss_affine.b2,
                 ]),
-                pan_affine: coreg
-                    .pan_affine
-                    .map(|p| [p.a0, p.a1, p.a2, p.b0, p.b1, p.b2]),
+                pan_affine: if coreg.applied {
+                    coreg
+                        .pan_affine
+                        .map(|p| [p.a0, p.a1, p.a2, p.b0, p.b1, p.b2])
+                } else {
+                    None
+                },
+                transform_model: Some(coreg.diagnostics.transform_model.clone()),
+                skip_reason,
+                diagnostics: Some(coreg.diagnostics.clone()),
                 accuracy_grade: grade,
                 notes,
             }
@@ -298,6 +341,12 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| path.display().to_string());
             let (source_crs, resolution_m) = probe_raster_crs_and_gsd(path, center_lat);
+            let reason = inp
+                .ref_skip_reason
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    "基准参考影像读取或空间重叠校验未通过，未执行自动配准。".to_string()
+                });
             ReferenceImageryProvenance {
                 used_reference_imagery: true,
                 source_name: name,
@@ -315,30 +364,44 @@ pub fn build_accuracy_report(inp: &AccuracyReportInput<'_>) -> AccuracyReport {
                 rmse_after_m: None,
                 mss_affine: None,
                 pan_affine: None,
+                transform_model: None,
+                skip_reason: Some(reason.clone()),
+                diagnostics: None,
                 accuracy_grade: "未完成基准配准（沿用星载原始 RPC）".to_string(),
-                notes: "已指定基准参考影像，但本次流程未产生有效配准结果。".to_string(),
+                notes: reason,
             }
         }
-        (None, _) => ReferenceImageryProvenance {
-            used_reference_imagery: false,
-            source_name: "未配置基准参考影像（星载原始 RPC 定位）".to_string(),
-            source_path: None,
-            source_crs: None,
-            resolution_m: None,
-            coregistration_applied: false,
-            match_step_m: None,
-            candidates_tested: 0,
-            matched_tie_points: 0,
-            ransac_inliers: 0,
-            rmse_before_px: None,
-            rmse_after_px: None,
-            rmse_before_m: None,
-            rmse_after_m: None,
-            mss_affine: None,
-            pan_affine: None,
-            accuracy_grade: "未做基准影像配准（星载原始 RPC 定位）".to_string(),
-            notes: "本次处理未配置基准参考底图（DOM），输出几何精度取决于卫星下传的原始 RPC 有理函数模型（高分系列典型无控定位误差约 5~25 m）；如需亚像元/米级绝对定位精度，请通过 --ref-raster / GF_REF_RASTER 配置基准正射影像。".to_string(),
-        },
+        (None, _) => {
+            let reason = inp
+                .ref_skip_reason
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    "本次处理未配置基准参考正射影像（DOM），保持星载原始 RPC 定位。".to_string()
+                });
+            ReferenceImageryProvenance {
+                used_reference_imagery: false,
+                source_name: "未命中重叠基准参考影像（星载原始 RPC 定位）".to_string(),
+                source_path: None,
+                source_crs: None,
+                resolution_m: None,
+                coregistration_applied: false,
+                match_step_m: None,
+                candidates_tested: 0,
+                matched_tie_points: 0,
+                ransac_inliers: 0,
+                rmse_before_px: None,
+                rmse_after_px: None,
+                rmse_before_m: None,
+                rmse_after_m: None,
+                mss_affine: None,
+                pan_affine: None,
+                transform_model: None,
+                skip_reason: Some(reason),
+                diagnostics: None,
+                accuracy_grade: "未做基准影像配准（星载原始 RPC 定位）".to_string(),
+                notes: "输出几何精度取决于卫星下传的原始 RPC 有理函数模型与 DEM 地形归算（高分系列典型无控定位误差约 5~25 m）；在陆地纹理充足且有基准正射影像覆盖的区域，系统将自动执行亚像元几何精校正。".to_string(),
+            }
+        }
     };
 
     AccuracyReport {
@@ -515,6 +578,9 @@ pub fn render_accuracy_report_markdown(r: &AccuracyReport) -> String {
         "| 精度评定等级 | **{}** |",
         r.reference_imagery.accuracy_grade
     );
+    if let Some(reason) = &r.reference_imagery.skip_reason {
+        let _ = writeln!(md, "| 未应用精校正原因 | {} |", reason);
+    }
     if r.reference_imagery.used_reference_imagery {
         let _ = writeln!(
             md,
@@ -795,11 +861,53 @@ pub fn render_accuracy_report_html(
             inliers = r.reference_imagery.ransac_inliers,
             inlier_ratio = inlier_ratio_str,
         )
+    } else if let Some(reason) = &r.reference_imagery.skip_reason {
+        format!(
+            r#"<div class="callout warn"><strong>未启用几何精校正原因：</strong>{reason}</div>"#,
+            reason = escape_html(reason)
+        )
     } else {
         format!(
             r#"<div class="callout warn">{notes}</div>"#,
             notes = escape_html(&r.reference_imagery.notes)
         )
+    };
+
+    let skip_reason_row_html = if let Some(reason) = &r.reference_imagery.skip_reason {
+        format!(
+            r#"<tr><th>未应用几何精校正原因</th><td style="color:var(--warn);font-weight:500">{reason}</td></tr>"#,
+            reason = escape_html(reason)
+        )
+    } else {
+        String::new()
+    };
+
+    let funnel_detail_html = if let Some(d) = &r.reference_imagery.diagnostics {
+        format!(
+            "全域预筛 {} 点 → 有效幅宽 {} 点（低纹理水体/平坦区 {} 点，占 {:.1}%）→ ZNCC 搜索 {} 点 → 匹配 {} 点 → RANSAC 内点 {} 点（内点率 {}）",
+            d.survey_grid_points,
+            d.in_swath_valid_points,
+            d.low_texture_water_or_flat,
+            d.low_texture_ratio_pct,
+            r.reference_imagery.candidates_tested,
+            r.reference_imagery.matched_tie_points,
+            r.reference_imagery.ransac_inliers,
+            inlier_ratio_str,
+        )
+    } else {
+        format!(
+            "候选 {} → 匹配 {} → 内点 {}（内点率 {}）",
+            r.reference_imagery.candidates_tested,
+            r.reference_imagery.matched_tie_points,
+            r.reference_imagery.ransac_inliers,
+            inlier_ratio_str,
+        )
+    };
+
+    let model_label = match r.reference_imagery.transform_model.as_deref() {
+        Some("affine_6p") => " · 6 参数影像空间仿射模型",
+        Some("rigid_translation_2p") => " · 2 参数刚性平移模型（局部海岸/岛屿安全约束）",
+        _ => "",
     };
 
     let mut affine_rows = String::new();
@@ -1282,8 +1390,9 @@ pub fn render_accuracy_report_html(
           <tbody>
             <tr><th>基准参考底图名称</th><td class="mono">{ref_name}</td></tr>
             <tr><th>基准底图坐标系 / 分辨率</th><td class="mono">{ref_crs} / {ref_res}</td></tr>
-            <tr><th>同名点匹配步长</th><td class="mono">{match_step}</td></tr>
-            <tr><th>RANSAC 控制点筛选</th><td class="mono">候选 {cand} → 匹配 {matched} → 内点 {inliers}（内点率 {inlier_ratio}）</td></tr>
+            <tr><th>同名点匹配步长与模型</th><td class="mono">{match_step}{model_label}</td></tr>
+            <tr><th>控制点筛选漏斗</th><td class="mono">{funnel_detail}</td></tr>
+            {skip_reason_row_html}
             <tr><th>几何精度综合评级</th><td><span class="badge tone-{grade_tone}">{grade_html}</span></td></tr>
           </tbody>
         </table>
@@ -1451,10 +1560,9 @@ pub fn render_accuracy_report_html(
             .match_step_m
             .map(|v| format!("{v:.1} m"))
             .unwrap_or_else(|| "—".to_string()),
-        cand = r.reference_imagery.candidates_tested,
-        matched = r.reference_imagery.matched_tie_points,
-        inliers = r.reference_imagery.ransac_inliers,
-        inlier_ratio = inlier_ratio_str,
+        model_label = escape_html(model_label),
+        funnel_detail = escape_html(&funnel_detail_html),
+        skip_reason_row_html = skip_reason_row_html,
         affine_table_html = affine_table_html,
         ref_notes = escape_html(&r.reference_imagery.notes),
         dem_badge = dem_badge,

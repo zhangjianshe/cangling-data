@@ -9,13 +9,14 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use gdal::raster::{Buffer, ColorInterpretation, GdalType, RasterCreationOptions};
 use gdal::spatial_ref::{AxisMappingStrategy, SpatialRef};
-use gdal::{Dataset, DriverManager};
+use gdal::{Dataset, DriverManager, Metadata as _};
 use image::{ImageFormat, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::coregister::CoregistrationReport;
+use crate::dem::DemGrid;
 use crate::kernel_types::{CogCompression, OrthoGridSpec, PanFusionModel, PyramidLevel};
 use crate::radiometric::RadiometricModel;
 use crate::rpc::FootprintSummary;
@@ -429,9 +430,420 @@ impl TiledGeoTiffStaging {
         Ok(())
     }
 
+    pub fn apply_cangling_tags(
+        &mut self,
+        input: &CanglingCogTagInput<'_>,
+        is_analytic: bool,
+    ) -> Result<()> {
+        apply_cangling_geotiff_tags(&mut self.dataset, input, is_analytic)
+    }
+
     pub fn flush(mut self) {
         self.dataset.flush_cache().ok();
     }
+}
+
+/// Complete provenance, geometric/elevation accuracy, footprint, and spectral calibration context
+/// injected into staging GeoTIFFs prior to single-pass Cloud-Optimized GeoTIFF (`LAYOUT=COG`) encoding.
+pub struct CanglingCogTagInput<'a> {
+    pub scene_id: &'a str,
+    pub source_path: Option<&'a Path>,
+    pub meta: &'a GaofenXmlMetadata,
+    pub footprint: &'a FootprintSummary,
+    pub grid: &'a OrthoGridSpec,
+    pub target_epsg: u32,
+    pub dem: &'a DemGrid,
+    pub dem_path: Option<&'a Path>,
+    pub ref_raster_path: Option<&'a Path>,
+    pub coreg: Option<&'a CoregistrationReport>,
+    pub pan_fusion: &'a PanFusionModel,
+    pub radiometric: &'a RadiometricModel,
+    pub compute_backend_used: &'a str,
+    pub cog_compression: CogCompression,
+}
+
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn compute_dem_elevation_stats_m(dem: &DemGrid) -> [f64; 3] {
+    if let Some([min_h, max_h, mean_h]) = dem.orthometric_stats_m {
+        return [round1(min_h), round1(max_h), round1(mean_h)];
+    }
+    if dem.data.is_empty() {
+        let h = round1(dem.fallback_height_m as f64);
+        return [h, h, h];
+    }
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut sum_v = 0.0_f64;
+    let mut cnt = 0usize;
+    for &v in &dem.data {
+        let vf = v as f64;
+        if vf.is_finite() {
+            min_v = min_v.min(vf);
+            max_v = max_v.max(vf);
+            sum_v += vf;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        let h = round1(dem.fallback_height_m as f64);
+        [h, h, h]
+    } else {
+        [round1(min_v), round1(max_v), round1(sum_v / cnt as f64)]
+    }
+}
+
+/// Inject three-tier `CANGLING` extension metadata tags (`cangling.cog.v1`) into an open GeoTIFF dataset:
+/// 1. Standard TIFF baseline tags (`TIFFTAG_SOFTWARE`, `TIFFTAG_DATETIME`, `TIFFTAG_IMAGEDESCRIPTION`);
+/// 2. Dataset-level `TIFF Tag 42112 (GDAL_METADATA)` default-domain `CANGLING_*` flat keys + `CANGLING_JSON`;
+/// 3. Per-band descriptions and `CANGLING_*` spectral/radiometric calibration attributes.
+pub fn apply_cangling_geotiff_tags(
+    ds: &mut Dataset,
+    input: &CanglingCogTagInput<'_>,
+    is_analytic: bool,
+) -> Result<()> {
+    let asset_role = if is_analytic {
+        "analytic_cog"
+    } else {
+        "visual_cog"
+    };
+    let processor_ver = format!("cangling-data/{}", env!("CARGO_PKG_VERSION"));
+    let software_tag = format!("{processor_ver} ({})", input.compute_backend_used);
+    let tiff_dt = input
+        .meta
+        .acquisition_time
+        .format("%Y:%m:%d %H:%M:%S")
+        .to_string();
+    let acq_rfc3339 = input.meta.acquisition_time.to_rfc3339();
+
+    let coreg_applied = input.coreg.is_some_and(|c| c.applied);
+    let coreg_summary_for_desc = match input.coreg {
+        Some(c) if c.applied => format!("Coreg RMSE {:.2}m", c.rmse_after_m),
+        _ => "RPC Ortho".to_string(),
+    };
+    let img_desc = format!(
+        "Cangling Ortho COG ({asset_role}) | {} {} | {} | GSD {:.2}m | EPSG:{} | {}",
+        input.meta.satellite_id,
+        input.meta.sensor_id,
+        acq_rfc3339,
+        input.grid.target_gsd_m,
+        input.target_epsg,
+        coreg_summary_for_desc
+    );
+
+    // Tier 1: Standard baseline TIFF tags
+    ds.set_metadata_item("TIFFTAG_SOFTWARE", &software_tag, "")?;
+    ds.set_metadata_item("TIFFTAG_DATETIME", &tiff_dt, "")?;
+    ds.set_metadata_item("TIFFTAG_IMAGEDESCRIPTION", &img_desc, "")?;
+
+    // Resolve DEM & reference source basenames
+    let dem_base = input
+        .dem
+        .source_path
+        .as_deref()
+        .or(input.dem_path)
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("constant_elevation");
+    let dem_source_label = if input.dem.geoid_corrected {
+        format!("{dem_base} (+EGM2008)")
+    } else {
+        dem_base.to_string()
+    };
+    let [elev_min_m, elev_max_m, elev_mean_m] = compute_dem_elevation_stats_m(input.dem);
+
+    let coreg_ref_name = input
+        .ref_raster_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .or_else(|| {
+            input.coreg.and_then(|c| {
+                Path::new(&c.reference_raster)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+            })
+        });
+
+    let pan_mode_str = serde_json::to_value(input.pan_fusion.mode)
+        .ok()
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| format!("{:?}", input.pan_fusion.mode).to_ascii_lowercase());
+    let rad_mode_raw = serde_json::to_value(input.radiometric.mode)
+        .ok()
+        .and_then(|v| v.as_str().map(ToString::to_string))
+        .unwrap_or_else(|| format!("{:?}", input.radiometric.mode).to_ascii_lowercase());
+    let rad_mode_for_asset = if is_analytic {
+        "dn_uint16_ortho".to_string()
+    } else {
+        format!("{rad_mode_raw}_srgb8")
+    };
+
+    // Tier 2: Dataset-level default-domain CANGLING_* flat keys (directly visible in QGIS / ArcGIS / gdalinfo)
+    ds.set_metadata_item("CANGLING_SCHEMA", "1.0", "")?;
+    ds.set_metadata_item("CANGLING_SCENE_ID", input.scene_id, "")?;
+    ds.set_metadata_item("CANGLING_ASSET_ROLE", asset_role, "")?;
+    ds.set_metadata_item("CANGLING_PROCESSOR", &processor_ver, "")?;
+    ds.set_metadata_item("CANGLING_COMPUTE_BACKEND", input.compute_backend_used, "")?;
+    ds.set_metadata_item("CANGLING_SATELLITE", &input.meta.satellite_id, "")?;
+    ds.set_metadata_item("CANGLING_SENSOR", &input.meta.sensor_id, "")?;
+    ds.set_metadata_item("CANGLING_SOURCE_LEVEL", &input.meta.product_level, "")?;
+    ds.set_metadata_item("CANGLING_PRODUCT_LEVEL", "L2A_ORTHO", "")?;
+    ds.set_metadata_item("CANGLING_ACQ_TIME_UTC", &acq_rfc3339, "")?;
+    ds.set_metadata_item(
+        "CANGLING_TARGET_CRS",
+        &format!("EPSG:{}", input.target_epsg),
+        "",
+    )?;
+    ds.set_metadata_item(
+        "CANGLING_GSD_M",
+        &format!("{:.4}", input.grid.target_gsd_m),
+        "",
+    )?;
+    ds.set_metadata_item(
+        "CANGLING_AREA_KM2",
+        &format!("{:.2}", input.footprint.area_km2),
+        "",
+    )?;
+    if let Some(src_p) = input.source_path {
+        if let Some(fname) = src_p.file_name().and_then(|s| s.to_str()) {
+            ds.set_metadata_item("CANGLING_SOURCE_NAME", fname, "")?;
+        }
+        if let Ok(md) = fs::metadata(src_p)
+            && md.is_file()
+        {
+            ds.set_metadata_item("CANGLING_SOURCE_BYTES", &md.len().to_string(), "")?;
+        }
+    }
+    if let Some(cc) = input.meta.cloud_cover {
+        ds.set_metadata_item("CANGLING_CLOUD_COVER_PCT", &format!("{cc:.2}"), "")?;
+    }
+    if let Some(on) = input.meta.off_nadir {
+        ds.set_metadata_item("CANGLING_OFF_NADIR_DEG", &format!("{on:.2}"), "")?;
+    }
+    if let Some(se) = input.meta.sun_elevation {
+        ds.set_metadata_item("CANGLING_SUN_ELEV_DEG", &format!("{se:.2}"), "")?;
+    }
+    if let Some(sa) = input.meta.sun_azimuth {
+        ds.set_metadata_item("CANGLING_SUN_AZIM_DEG", &format!("{sa:.2}"), "")?;
+    }
+    ds.set_metadata_item("CANGLING_DEM_SOURCE", &dem_source_label, "")?;
+    ds.set_metadata_item(
+        "CANGLING_GEOID_APPLIED",
+        if input.dem.geoid_corrected {
+            "true"
+        } else {
+            "false"
+        },
+        "",
+    )?;
+    ds.set_metadata_item(
+        "CANGLING_ELEV_MIN_MAX_MEAN_M",
+        &format!("{elev_min_m:.1},{elev_max_m:.1},{elev_mean_m:.1}"),
+        "",
+    )?;
+    ds.set_metadata_item(
+        "CANGLING_COREG_APPLIED",
+        if coreg_applied { "true" } else { "false" },
+        "",
+    )?;
+    if let Some(ref ref_lbl) = coreg_ref_name {
+        ds.set_metadata_item("CANGLING_COREG_REF", ref_lbl, "")?;
+    }
+    if let Some(c) = input.coreg {
+        ds.set_metadata_item(
+            "CANGLING_COREG_INLIERS",
+            &format!("{}/{}", c.ransac_inliers, c.matched_tie_points),
+            "",
+        )?;
+        ds.set_metadata_item(
+            "CANGLING_COREG_RMSE_BEFORE_M",
+            &format!("{:.2}", c.rmse_before_m),
+            "",
+        )?;
+        if c.applied {
+            ds.set_metadata_item(
+                "CANGLING_COREG_RMSE_M",
+                &format!("{:.2}", c.rmse_after_m),
+                "",
+            )?;
+            ds.set_metadata_item(
+                "CANGLING_COREG_RMSE_PX",
+                &format!("{:.2}", c.rmse_after_px),
+                "",
+            )?;
+        }
+    }
+    ds.set_metadata_item("CANGLING_PAN_SHARPEN", &pan_mode_str, "")?;
+    ds.set_metadata_item("CANGLING_RADIOMETRIC", &rad_mode_for_asset, "")?;
+    ds.set_metadata_item(
+        "CANGLING_COG_COMPRESS",
+        input.cog_compression.gdal_name(),
+        "",
+    )?;
+
+    // Compact rounded WGS84 [lon, lat] MultiPolygon for CANGLING_JSON (< 3 KB)
+    let rounded_bbox = [
+        round6(input.footprint.bbox[0]),
+        round6(input.footprint.bbox[1]),
+        round6(input.footprint.bbox[2]),
+        round6(input.footprint.bbox[3]),
+    ];
+    let rounded_mp: Vec<Vec<Vec<[f64; 2]>>> = input
+        .footprint
+        .multipolygon
+        .iter()
+        .map(|poly| {
+            poly.iter()
+                .map(|ring| {
+                    ring.iter()
+                        .map(|pt| [round6(pt[0]), round6(pt[1])])
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+
+    let payload = json!({
+        "schema": "cangling.cog.v1",
+        "scene_id": input.scene_id,
+        "asset_role": asset_role,
+        "datetime": acq_rfc3339,
+        "start_datetime": input.meta.start_datetime.unwrap_or(input.meta.acquisition_time).to_rfc3339(),
+        "end_datetime": input.meta.end_datetime.unwrap_or(input.meta.acquisition_time).to_rfc3339(),
+        "bbox_epsg4326": rounded_bbox,
+        "footprint_epsg4326": {
+            "type": "MultiPolygon",
+            "coordinates": rounded_mp
+        },
+        "properties": {
+            "platform": input.meta.satellite_id,
+            "instruments": [input.meta.sensor_id],
+            "gsd": round6(input.grid.target_gsd_m),
+            "eo:cloud_cover": input.meta.cloud_cover.map(round2),
+            "view:off_nadir": input.meta.off_nadir.map(round2),
+            "view:sun_elevation": input.meta.sun_elevation.map(round2),
+            "view:sun_azimuth": input.meta.sun_azimuth.map(round2),
+            "proj:epsg": input.target_epsg,
+            "cangling:target_crs": format!("EPSG:{}", input.target_epsg),
+            "cangling:area_km2": round2(input.footprint.area_km2),
+            "cangling:source_product_level": input.meta.product_level,
+            "cangling:product_level": "L2A_ORTHO",
+            "cangling:processor": processor_ver,
+            "cangling:compute_backend": input.compute_backend_used,
+            "cangling:cog_compression": input.cog_compression.gdal_name(),
+            "cangling:pan_sharpen_mode": pan_mode_str,
+            "cangling:radiometric_mode": rad_mode_for_asset,
+            "cangling:dem_source": dem_base,
+            "cangling:geoid_applied": input.dem.geoid_corrected,
+            "cangling:elev_min_m": elev_min_m,
+            "cangling:elev_max_m": elev_max_m,
+            "cangling:elev_mean_m": elev_mean_m,
+            "cangling:coregistered": coreg_applied,
+            "cangling:coregistration_ref": coreg_ref_name,
+            "cangling:coregistration_model": input.coreg.map(|c| c.diagnostics.transform_model.as_str()),
+            "cangling:coregistration_skip_reason": input.coreg.and_then(|c| c.skip_reason.as_deref()),
+            "cangling:coregistration_inliers": input.coreg.map(|c| c.ransac_inliers),
+            "cangling:coregistration_tie_points": input.coreg.map(|c| c.matched_tie_points),
+            "cangling:coregistration_rmse_before_m": input.coreg.filter(|c| c.applied).map(|c| round2(c.rmse_before_m)),
+            "cangling:coregistration_rmse_m": input.coreg.filter(|c| c.applied).map(|c| round2(c.rmse_after_m)),
+            "cangling:coregistration_rmse_px": input.coreg.filter(|c| c.applied).map(|c| round2(c.rmse_after_px)),
+        }
+    });
+    let compact_json = serde_json::to_string(&payload)?;
+    ds.set_metadata_item("CANGLING_JSON", &compact_json, "")?;
+
+    // Tier 3: Per-band descriptions & CANGLING_* spectral/radiometric metadata
+    let band_count = ds.raster_count();
+    if is_analytic {
+        if band_count >= 4 {
+            let specs = [
+                ("Blue (B1, 450-520nm)", "blue", "0.485", "0.070", "450-520"),
+                (
+                    "Green (B2, 520-590nm)",
+                    "green",
+                    "0.555",
+                    "0.070",
+                    "520-590",
+                ),
+                ("Red (B3, 630-690nm)", "red", "0.660", "0.060", "630-690"),
+                ("NIR (B4, 770-890nm)", "nir", "0.830", "0.120", "770-890"),
+            ];
+            for (i, (desc, cn, wl, fwhm, rng)) in specs.iter().enumerate() {
+                let mut rb = ds.rasterband(i + 1)?;
+                rb.set_description(desc)?;
+                rb.set_metadata_item("CANGLING_COMMON_NAME", cn, "")?;
+                rb.set_metadata_item("CANGLING_WAVELENGTH_UM", wl, "")?;
+                rb.set_metadata_item("CANGLING_FWHM_UM", fwhm, "")?;
+                rb.set_metadata_item("CANGLING_BAND_RANGE_NM", rng, "")?;
+                rb.set_metadata_item("CANGLING_UNIT", "DN_UInt16", "")?;
+                if let Some(bs) = input.radiometric.bands.get(i) {
+                    rb.set_metadata_item(
+                        "CANGLING_HAZE_FLOOR_DN",
+                        &bs.haze_floor_dn.to_string(),
+                        "",
+                    )?;
+                    rb.set_metadata_item(
+                        "CANGLING_STRETCH_RANGE_DN",
+                        &format!("{}-{}", bs.low_stretch_dn, bs.high_stretch_dn),
+                        "",
+                    )?;
+                }
+            }
+        } else if band_count == 1 {
+            let mut rb = ds.rasterband(1)?;
+            rb.set_description("Panchromatic (B1, 450-900nm)")?;
+            rb.set_metadata_item("CANGLING_COMMON_NAME", "pan", "")?;
+            rb.set_metadata_item("CANGLING_WAVELENGTH_UM", "0.675", "")?;
+            rb.set_metadata_item("CANGLING_FWHM_UM", "0.450", "")?;
+            rb.set_metadata_item("CANGLING_BAND_RANGE_NM", "450-900", "")?;
+            rb.set_metadata_item("CANGLING_UNIT", "DN_UInt16", "")?;
+        }
+    } else if band_count >= 4 {
+        let visual_specs = [
+            (
+                "Red (TrueColor 8-bit, 630-690nm)",
+                "red",
+                Some("0.660"),
+                "sRGB_UInt8",
+            ),
+            (
+                "Green (TrueColor 8-bit, 520-590nm)",
+                "green",
+                Some("0.555"),
+                "sRGB_UInt8",
+            ),
+            (
+                "Blue (TrueColor 8-bit, 450-520nm)",
+                "blue",
+                Some("0.485"),
+                "sRGB_UInt8",
+            ),
+            ("Alpha (Valid Data Opacity)", "alpha", None, "Opacity_UInt8"),
+        ];
+        for (i, (desc, cn, wl_opt, unit)) in visual_specs.iter().enumerate() {
+            let mut rb = ds.rasterband(i + 1)?;
+            rb.set_description(desc)?;
+            rb.set_metadata_item("CANGLING_COMMON_NAME", cn, "")?;
+            if let Some(wl) = wl_opt {
+                rb.set_metadata_item("CANGLING_WAVELENGTH_UM", wl, "")?;
+            }
+            rb.set_metadata_item("CANGLING_UNIT", unit, "")?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Write a standard Cloud-Optimized GeoTIFF (`COG`) in a single pass using `ZSTD` / `LZW` / `DEFLATE`.

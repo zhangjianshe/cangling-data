@@ -1,4 +1,4 @@
-use gdal::Dataset;
+use gdal::{Dataset, Metadata as _};
 use tempfile::tempdir;
 
 use cangling_data::base_data::{BaseDataRegistry, set_base_data_dir_override};
@@ -96,6 +96,80 @@ fn end_to_end_gf2_coregister_pansharpen_gpu_and_cpu_parity() {
 
     // Verify GPU vs CPU 16-bit analytic COG parity (< 0.05 DN mean absolute difference)
     let ds_a = Dataset::open(out_gpu.join("analytic_cog.tif")).expect("open gpu analytic_cog");
+    let ds_v = Dataset::open(out_gpu.join("visual_cog.tif")).expect("open gpu visual_cog");
+
+    // Verify 3-tier CANGLING GeoTIFF extension tags & LAYOUT=COG preservation
+    assert_eq!(
+        ds_a.metadata_item("LAYOUT", "IMAGE_STRUCTURE").as_deref(),
+        Some("COG"),
+        "analytic_cog.tif must preserve LAYOUT=COG"
+    );
+    assert_eq!(
+        ds_v.metadata_item("LAYOUT", "IMAGE_STRUCTURE").as_deref(),
+        Some("COG"),
+        "visual_cog.tif must preserve LAYOUT=COG"
+    );
+    assert!(
+        ds_a.metadata_item("TIFFTAG_SOFTWARE", "")
+            .unwrap_or_default()
+            .starts_with("cangling-data/"),
+        "TIFFTAG_SOFTWARE must be present"
+    );
+    assert_eq!(
+        ds_a.metadata_item("CANGLING_SCHEMA", "").as_deref(),
+        Some("1.0")
+    );
+    assert_eq!(
+        ds_a.metadata_item("CANGLING_ASSET_ROLE", "").as_deref(),
+        Some("analytic_cog")
+    );
+    assert_eq!(
+        ds_v.metadata_item("CANGLING_ASSET_ROLE", "").as_deref(),
+        Some("visual_cog")
+    );
+    assert_eq!(
+        ds_a.metadata_item("CANGLING_COREG_APPLIED", "").as_deref(),
+        Some("true")
+    );
+    assert!(
+        ds_a.metadata_item("CANGLING_COREG_RMSE_M", "")
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(|v| v > 0.0 && v < 5.0),
+        "CANGLING_COREG_RMSE_M must be a valid calibrated meter RMSE"
+    );
+    let cangling_json_raw = ds_a
+        .metadata_item("CANGLING_JSON", "")
+        .expect("CANGLING_JSON tag must exist");
+    assert!(
+        cangling_json_raw.len() < 4096,
+        "CANGLING_JSON header payload must stay < 4 KB, got {} B",
+        cangling_json_raw.len()
+    );
+    let cangling_json: serde_json::Value =
+        serde_json::from_str(&cangling_json_raw).expect("parse CANGLING_JSON");
+    assert_eq!(cangling_json["schema"], "cangling.cog.v1");
+    assert_eq!(cangling_json["footprint_epsg4326"]["type"], "MultiPolygon");
+    assert!(
+        cangling_json["properties"]["cangling:coregistration_rmse_m"]
+            .as_f64()
+            .is_some()
+    );
+    let rb1 = ds_a.rasterband(1).expect("band 1");
+    assert_eq!(rb1.description().unwrap(), "Blue (B1, 450-520nm)");
+    assert_eq!(
+        rb1.metadata_item("CANGLING_COMMON_NAME", "").as_deref(),
+        Some("blue")
+    );
+    assert_eq!(
+        rb1.metadata_item("CANGLING_WAVELENGTH_UM", "").as_deref(),
+        Some("0.485")
+    );
+    let vb4 = ds_v.rasterband(4).expect("visual band 4");
+    assert_eq!(
+        vb4.metadata_item("CANGLING_COMMON_NAME", "").as_deref(),
+        Some("alpha")
+    );
+
     let ds_b = Dataset::open(out_cpu.join("analytic_cog.tif")).expect("open cpu analytic_cog");
     let (w, h) = ds_a.raster_size();
     let buf_a = ds_a

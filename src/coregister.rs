@@ -10,6 +10,30 @@ use crate::cpu_kernel::solve_linear_system;
 use crate::dem::DemGrid;
 use crate::rpc::{RpcAffineCorrection, RpcModel, geodesic_distance_m};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoregistrationDiagnostics {
+    /// Total spatial survey grid points evaluated across the overlap bbox
+    pub survey_grid_points: usize,
+    /// Survey points inside valid L1A swath and valid reference raster window
+    pub in_swath_valid_points: usize,
+    /// In-swath survey points rejected as low-texture water / cloud / flat terrain
+    pub low_texture_water_or_flat: usize,
+    /// Percentage of valid in-swath area lacking structural edges (`0.0..=100.0`)
+    pub low_texture_ratio_pct: f64,
+    /// Candidates rejected during ZNCC window sampling (boundary/nodata clip)
+    pub patch_nodata_rejected: usize,
+    /// Candidates rejected because patch Sobel texture std < threshold
+    pub patch_low_texture_rejected: usize,
+    /// Candidates rejected because ZNCC peak < `0.26`
+    pub low_zncc_rejected: usize,
+    /// Candidates rejected because Peak-to-Sidelobe Ratio (PSR) < `2.9`
+    pub low_psr_rejected: usize,
+    /// Spatial transform model applied: `"affine_6p"`, `"rigid_translation_2p"`, or `"none"`
+    pub transform_model: String,
+    /// Fraction of scene diagonal spanned by RANSAC inliers (`0.0..=1.0`)
+    pub inlier_spatial_span_ratio: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoregistrationReport {
     pub reference_raster: String,
@@ -24,6 +48,10 @@ pub struct CoregistrationReport {
     pub mss_affine: RpcAffineCorrection,
     pub pan_affine: Option<RpcAffineCorrection>,
     pub applied: bool,
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+    #[serde(default)]
+    pub diagnostics: CoregistrationDiagnostics,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,38 +116,114 @@ pub fn auto_coregister_with_reference(
     let ov_span_lat = ov_max_lat - ov_min_lat;
     let max_pixels_across = (ov_span_lon / step_dlon).min(ov_span_lat / step_dlat);
 
-    let (tpl_size, search_m, max_rad, grid_n): (usize, f64, isize, usize) =
-        if max_pixels_across < 400.0 {
-            (28, 75.0, 28, 8)
-        } else {
-            (48, 90.0, 32, 10)
-        };
+    let (tpl_size, search_m, max_rad): (usize, f64, isize) = if max_pixels_across < 400.0 {
+        (28, 85.0, 28)
+    } else if match_step_m >= 6.0 {
+        // Medium-resolution MSS (~8m GF1/GF6): compact 36px (280m) patch avoids straddling coastal clouds/shorelines while searching ±135m
+        (36, 135.0, 26)
+    } else {
+        (44, 110.0, 32)
+    };
     let search_rad: isize = ((search_m / match_step_m).ceil() as isize).clamp(14, max_rad);
 
-    // Inset candidate centers by patch half-extent so search windows stay inside valid L1A swath
+    // Inset candidate centers by patch half-extent so search windows stay inside valid overlap
     let half_ext_px = (tpl_size as f64 * 0.5) + (search_rad as f64) + 2.0;
-    let pad_lon = (half_ext_px * step_dlon).min(ov_span_lon * 0.35);
-    let pad_lat = (half_ext_px * step_dlat).min(ov_span_lat * 0.35);
+    let pad_lon = (half_ext_px * step_dlon).min(ov_span_lon * 0.25);
+    let pad_lat = (half_ext_px * step_dlat).min(ov_span_lat * 0.25);
     let inner_min_lon = ov_min_lon + pad_lon;
     let inner_max_lon = ov_max_lon - pad_lon;
     let inner_min_lat = ov_min_lat + pad_lat;
     let inner_max_lat = ov_max_lat - pad_lat;
 
-    let mut candidates = Vec::with_capacity(grid_n * grid_n);
-    for gy in 0..grid_n {
-        let fy = (gy as f64 + 0.5) / grid_n as f64;
+    let raw_mss_rpc = mss_rpc.clone();
+
+    // Stage A: Dense 24x24 texture-guided spatial survey so partial-land / coastal / island scenes
+    // concentrate tie-point matching onto structured land features rather than wasting 85%+ of points in open sea
+    let survey_n: usize = 24;
+    let macro_bins: usize = 6;
+    let mut survey_coords = Vec::with_capacity(survey_n * survey_n);
+    for sy in 0..survey_n {
+        let fy = (sy as f64 + 0.5) / survey_n as f64;
         let lat = inner_max_lat - fy * (inner_max_lat - inner_min_lat);
-        for gx in 0..grid_n {
-            let fx = (gx as f64 + 0.5) / grid_n as f64;
+        let by = (sy * macro_bins / survey_n).min(macro_bins - 1);
+        for sx in 0..survey_n {
+            let fx = (sx as f64 + 0.5) / survey_n as f64;
             let lon = inner_min_lon + fx * (inner_max_lon - inner_min_lon);
-            candidates.push((lon, lat));
+            let bx = (sx * macro_bins / survey_n).min(macro_bins - 1);
+            survey_coords.push((by * macro_bins + bx, lon, lat));
         }
     }
 
-    let raw_mss_rpc = mss_rpc.clone();
-    let tie_points: Vec<GroundTiePoint> = candidates
+    let survey_results: Vec<(usize, f64, f64, SurveyPointKind)> = survey_coords
         .par_iter()
-        .filter_map(|&(lon0, lat0)| {
+        .map(|&(bucket, lon, lat)| {
+            let kind = probe_survey_texture(
+                lon,
+                lat,
+                step_dlon,
+                step_dlat,
+                &ref_sampler,
+                &l1a_sampler,
+                &raw_mss_rpc,
+                dem,
+            );
+            (bucket, lon, lat, kind)
+        })
+        .collect();
+
+    let survey_grid_points = survey_results.len();
+    let mut in_swath_valid_points = 0usize;
+    let mut low_texture_water_or_flat = 0usize;
+    let mut buckets: Vec<Vec<(f32, f64, f64)>> = vec![Vec::new(); macro_bins * macro_bins];
+
+    for (bucket, lon, lat, kind) in survey_results {
+        match kind {
+            SurveyPointKind::OutOfSwathOrNodata => {}
+            SurveyPointKind::LowTexture => {
+                in_swath_valid_points += 1;
+                low_texture_water_or_flat += 1;
+            }
+            SurveyPointKind::Structured(edge_score) => {
+                in_swath_valid_points += 1;
+                buckets[bucket].push((edge_score, lon, lat));
+            }
+        }
+    }
+
+    for b in &mut buckets {
+        b.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    let low_texture_ratio_pct = if in_swath_valid_points > 0 {
+        ((low_texture_water_or_flat as f64 / in_swath_valid_points as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+
+    // Round-robin select up to 120 spatially distributed high-texture candidates across all non-empty macro-zones
+    let max_candidates = 120usize;
+    let mut candidates: Vec<(f64, f64)> = Vec::with_capacity(max_candidates);
+    let mut depth = 0usize;
+    loop {
+        let mut added_in_round = false;
+        for b in &buckets {
+            if let Some(&(_, lon, lat)) = b.get(depth) {
+                candidates.push((lon, lat));
+                added_in_round = true;
+                if candidates.len() >= max_candidates {
+                    break;
+                }
+            }
+        }
+        if !added_in_round || candidates.len() >= max_candidates {
+            break;
+        }
+        depth += 1;
+    }
+
+    let outcomes: Vec<PatchMatchOutcome> = candidates
+        .par_iter()
+        .map(|&(lon0, lat0)| {
             match_single_patch(
                 lon0,
                 lat0,
@@ -135,6 +239,21 @@ pub fn auto_coregister_with_reference(
         })
         .collect();
 
+    let mut tie_points = Vec::new();
+    let mut patch_nodata_rejected = 0usize;
+    let mut patch_low_texture_rejected = 0usize;
+    let mut low_zncc_rejected = 0usize;
+    let mut low_psr_rejected = 0usize;
+    for out in outcomes {
+        match out {
+            PatchMatchOutcome::Matched(tp) => tie_points.push(tp),
+            PatchMatchOutcome::Nodata => patch_nodata_rejected += 1,
+            PatchMatchOutcome::LowTexture => patch_low_texture_rejected += 1,
+            PatchMatchOutcome::LowZncc => low_zncc_rejected += 1,
+            PatchMatchOutcome::LowPsr => low_psr_rejected += 1,
+        }
+    }
+
     let candidates_tested = candidates.len();
     let matched_tie_points = tie_points.len();
 
@@ -144,7 +263,21 @@ pub fn auto_coregister_with_reference(
         .unwrap_or_default()
         .to_string();
 
+    let mut diag = CoregistrationDiagnostics {
+        survey_grid_points,
+        in_swath_valid_points,
+        low_texture_water_or_flat,
+        low_texture_ratio_pct,
+        patch_nodata_rejected,
+        patch_low_texture_rejected,
+        low_zncc_rejected,
+        low_psr_rejected,
+        transform_model: "none".to_string(),
+        inlier_spatial_span_ratio: 0.0,
+    };
+
     if matched_tie_points < 4 {
+        let reason = explain_coregistration_skip(&diag, candidates_tested, matched_tie_points, 0);
         return Ok(CoregistrationReport {
             reference_raster: ref_name,
             match_step_m,
@@ -158,15 +291,23 @@ pub fn auto_coregister_with_reference(
             mss_affine: mss_rpc.affine,
             pan_affine: pan_rpc.as_ref().map(|p| p.affine),
             applied: false,
+            skip_reason: Some(reason),
+            diagnostics: diag,
         });
     }
 
-    let (fitted_mss_affine, inlier_indices) = ransac_fit_rpc_affine(
+    let (mut fitted_mss_affine, inlier_indices) = ransac_fit_rpc_affine(
         &tie_points,
         2.5 * (match_step_m / mss_gsd_m.max(0.2)).max(1.0),
     );
 
     if inlier_indices.len() < 4 {
+        let reason = explain_coregistration_skip(
+            &diag,
+            candidates_tested,
+            matched_tie_points,
+            inlier_indices.len(),
+        );
         return Ok(CoregistrationReport {
             reference_raster: ref_name,
             match_step_m,
@@ -180,7 +321,55 @@ pub fn auto_coregister_with_reference(
             mss_affine: mss_rpc.affine,
             pan_affine: pan_rpc.as_ref().map(|p| p.affine),
             applied: false,
+            skip_reason: Some(reason),
+            diagnostics: diag,
         });
+    }
+
+    // Measure spatial distribution of RANSAC inliers across the L1A swath:
+    // if control points are concentrated on a local coastline/island (< 42% of scene diagonal or < 8 inliers),
+    // enforce a 2-parameter rigid RPC translation (`Δs, Δl`) so far-field ocean/cloud areas never suffer lever-arm shear.
+    let (mut min_s, mut max_s) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_l, mut max_l) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &idx in &inlier_indices {
+        let tp = &tie_points[idx];
+        min_s = min_s.min(tp.mss_s_rpc);
+        max_s = max_s.max(tp.mss_s_rpc);
+        min_l = min_l.min(tp.mss_l_rpc);
+        max_l = max_l.max(tp.mss_l_rpc);
+    }
+    let norm_span_s = ((max_s - min_s) / (l1a_sampler.width.max(1) as f64)).clamp(0.0, 1.0);
+    let norm_span_l = ((max_l - min_l) / (l1a_sampler.height.max(1) as f64)).clamp(0.0, 1.0);
+    let diag_span_ratio =
+        (norm_span_s.hypot(norm_span_l) / std::f64::consts::SQRT_2).clamp(0.0, 1.0);
+    let area_span_ratio = norm_span_s * norm_span_l;
+    diag.inlier_spatial_span_ratio = (diag_span_ratio * 1000.0).round() / 1000.0;
+
+    let use_full_affine =
+        inlier_indices.len() >= 8 && diag_span_ratio >= 0.42 && area_span_ratio >= 0.10;
+    if use_full_affine {
+        diag.transform_model = "affine_6p".to_string();
+    } else {
+        let n_in = inlier_indices.len() as f64;
+        let mean_ds = inlier_indices
+            .iter()
+            .map(|&i| tie_points[i].mss_s_obs - tie_points[i].mss_s_rpc)
+            .sum::<f64>()
+            / n_in;
+        let mean_dl = inlier_indices
+            .iter()
+            .map(|&i| tie_points[i].mss_l_obs - tie_points[i].mss_l_rpc)
+            .sum::<f64>()
+            / n_in;
+        fitted_mss_affine = RpcAffineCorrection {
+            a0: mean_ds,
+            a1: 1.0,
+            a2: 0.0,
+            b0: mean_dl,
+            b1: 0.0,
+            b2: 1.0,
+        };
+        diag.transform_model = "rigid_translation_2p".to_string();
     }
 
     // Compute RMSE before and after calibration across RANSAC inliers
@@ -222,7 +411,8 @@ pub fn auto_coregister_with_reference(
                 ([ps_rpc, pl_rpc], [ps_obs, pl_obs])
             })
             .collect();
-        let p_aff = if pan_pairs.len() >= 8
+        let p_aff = if use_full_affine
+            && pan_pairs.len() >= 8
             && let Some(aff) = fit_least_squares_affine(&pan_pairs)
             && (aff.a1 - 1.0).abs() <= 0.015
             && (aff.b2 - 1.0).abs() <= 0.015
@@ -263,7 +453,125 @@ pub fn auto_coregister_with_reference(
         mss_affine: fitted_mss_affine,
         pan_affine: fitted_pan_affine,
         applied: true,
+        skip_reason: None,
+        diagnostics: diag,
     })
+}
+
+enum SurveyPointKind {
+    OutOfSwathOrNodata,
+    LowTexture,
+    Structured(f32),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_survey_texture(
+    lon0: f64,
+    lat0: f64,
+    step_dlon: f64,
+    step_dlat: f64,
+    ref_sampler: &ReferenceLuminanceSampler,
+    l1a_sampler: &L1aLuminanceCache,
+    raw_rpc: &RpcModel,
+    dem: &DemGrid,
+) -> SurveyPointKind {
+    const N: usize = 15;
+    const HALF: isize = (N as isize) / 2;
+    let mut ref_buf = [0.0_f32; N * N];
+    let mut l1a_buf = [0.0_f32; N * N];
+
+    for r in 0..N {
+        let dy = r as isize - HALF;
+        let lat = lat0 - (dy as f64) * step_dlat * 1.5;
+        for c in 0..N {
+            let dx = c as isize - HALF;
+            let lon = lon0 + (dx as f64) * step_dlon * 1.5;
+            let Some(rv) = ref_sampler.sample_wgs84(lon, lat) else {
+                return SurveyPointKind::OutOfSwathOrNodata;
+            };
+            let h = dem.sample_height(lon, lat);
+            let (s, l) = raw_rpc.ground_to_image_raw(lon, lat, h);
+            let Some(lv) = l1a_sampler.sample_bilinear(s, l) else {
+                return SurveyPointKind::OutOfSwathOrNodata;
+            };
+            ref_buf[r * N + c] = rv;
+            l1a_buf[r * N + c] = lv;
+        }
+    }
+
+    let ref_mean_dn = ref_buf.iter().map(|&v| v as f64).sum::<f64>() / (N * N) as f64;
+    let l1a_mean_dn = l1a_buf.iter().map(|&v| v as f64).sum::<f64>() / (N * N) as f64;
+
+    let ref_grad = sobel_magnitude(&ref_buf, N, N);
+    let l1a_grad = sobel_magnitude(&l1a_buf, N, N);
+    let m = ref_grad.len() as f64;
+    let mean_r = ref_grad.iter().map(|&v| v as f64).sum::<f64>() / m;
+    let var_r = ref_grad
+        .iter()
+        .map(|&v| (v as f64 - mean_r).powi(2))
+        .sum::<f64>()
+        / m;
+    let std_r = var_r.sqrt();
+
+    let mean_l = l1a_grad.iter().map(|&v| v as f64).sum::<f64>() / m;
+    let var_l = l1a_grad
+        .iter()
+        .map(|&v| (v as f64 - mean_l).powi(2))
+        .sum::<f64>()
+        / m;
+    let std_l = var_l.sqrt();
+
+    // Scale-invariant relative Sobel contrast (`std_grad / mean_dn`):
+    // - Open sea, JPEG basemap sea tiles, detector striping & smooth cloud tops have relative Sobel std < 0.11;
+    // - True land structures (roads, coastlines, breakwaters, field boundaries, buildings) have relative Sobel std ~ 0.18..1.20.
+    let rel_std_r = std_r / ref_mean_dn.max(20.0);
+    let rel_std_l = std_l / l1a_mean_dn.max(40.0);
+
+    if std_r < 5.5 || rel_std_r < 0.11 || rel_std_l < 0.10 {
+        SurveyPointKind::LowTexture
+    } else {
+        SurveyPointKind::Structured((rel_std_r * rel_std_l).sqrt() as f32)
+    }
+}
+
+fn explain_coregistration_skip(
+    diag: &CoregistrationDiagnostics,
+    candidates_tested: usize,
+    matched_tie_points: usize,
+    ransac_inliers: usize,
+) -> String {
+    if diag.in_swath_valid_points == 0 {
+        return "基准参考影像与本景有效成像幅宽无实际像素重叠（全部采样点均位于有效像素区外或基准底图无值区），已保持星载原始 RPC 定位。".to_string();
+    }
+    if diag.low_texture_ratio_pct >= 65.0 && ransac_inliers < 4 {
+        return format!(
+            "景内有效幅宽约 {:.1}% 为大面积海域水体、云盖或低纹理平坦区（全域预筛 {} 个有效点中仅 {} 个具备地物边缘结构，提取匹配点 {} 个、RANSAC 一致内点 {} 个，低于安全启用阈值 4 个），为防止局部弱约束引发整景几何畸变，已自动保护性保持星载原始 RPC + DEM 正射定位。",
+            diag.low_texture_ratio_pct,
+            diag.in_swath_valid_points,
+            diag.in_swath_valid_points
+                .saturating_sub(diag.low_texture_water_or_flat),
+            matched_tie_points,
+            ransac_inliers,
+        );
+    }
+    if matched_tie_points < 4 {
+        return format!(
+            "在 {} 个高纹理候选点中仅匹配到 {} 个显著同名点（ZNCC 相关性不足剔除 {} 点、重复纹理主旁瓣比不足剔除 {} 点，可能受云雾阴影遮挡、大幅季节性地物变化或原始 RPC 初始偏差超出搜索半径影响），未达最低 4 点阈值，已保持星载原始 RPC 定位。",
+            candidates_tested, matched_tie_points, diag.low_zncc_rejected, diag.low_psr_rejected,
+        );
+    }
+    format!(
+        "虽匹配到 {} 个候选同名点，但经 RANSAC 刚性几何一致性检验后仅保留 {} 个一致内点（低于最低安全阈值 4 个，局部云影或动态地物导致残差方向发散），已拒绝施加不可靠偏移并保持星载原始 RPC 定位。",
+        matched_tie_points, ransac_inliers
+    )
+}
+
+enum PatchMatchOutcome {
+    Matched(GroundTiePoint),
+    Nodata,
+    LowTexture,
+    LowZncc,
+    LowPsr,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,7 +586,7 @@ fn match_single_patch(
     l1a_sampler: &L1aLuminanceCache,
     raw_rpc: &RpcModel,
     dem: &DemGrid,
-) -> Option<GroundTiePoint> {
+) -> PatchMatchOutcome {
     // Raw template needs a 1-px border for 3x3 Sobel gradient
     let tpl_raw_n = tpl_size + 2;
     let half_tpl = (tpl_raw_n as isize) / 2;
@@ -290,7 +598,9 @@ fn match_single_patch(
         for c in 0..tpl_raw_n {
             let dx = c as isize - half_tpl;
             let lon = lon0 + (dx as f64) * step_dlon;
-            let v = ref_sampler.sample_wgs84(lon, lat)?;
+            let Some(v) = ref_sampler.sample_wgs84(lon, lat) else {
+                return PatchMatchOutcome::Nodata;
+            };
             ref_raw[r * tpl_raw_n + c] = v;
         }
     }
@@ -308,7 +618,9 @@ fn match_single_patch(
             let lon = lon0 + (dx as f64) * step_dlon;
             let h = dem.sample_height(lon, lat);
             let (s, l) = raw_rpc.ground_to_image_raw(lon, lat, h);
-            let v = l1a_sampler.sample_bilinear(s, l)?;
+            let Some(v) = l1a_sampler.sample_bilinear(s, l) else {
+                return PatchMatchOutcome::Nodata;
+            };
             l1a_raw[r * search_raw_n + c] = v;
         }
     }
@@ -327,8 +639,8 @@ fn match_single_patch(
         tpl_zm.push(d);
     }
     // Reject flat/cloud/water patches lacking structural edges
-    if (var_t / n_tpl).sqrt() < 1.5 {
-        return None;
+    if (var_t / n_tpl).sqrt() < 1.4 {
+        return PatchMatchOutcome::LowTexture;
     }
     let norm_t = var_t.sqrt();
 
@@ -367,8 +679,8 @@ fn match_single_patch(
         }
     }
 
-    if best_score < 0.28 {
-        return None;
+    if best_score < 0.26 {
+        return PatchMatchOutcome::LowZncc;
     }
 
     // Peak-to-Sidelobe Ratio (PSR) check outside 5x5 neighborhood around peak
@@ -394,8 +706,8 @@ fn match_single_patch(
             .max(1e-8)
             .sqrt();
         let psr = (best_score - side_mean) / side_std;
-        if psr < 3.1 {
-            return None;
+        if psr < 2.9 {
+            return PatchMatchOutcome::LowPsr;
         }
     }
 
@@ -432,7 +744,7 @@ fn match_single_patch(
     let (mss_s_rpc, mss_l_rpc) = raw_rpc.ground_to_image_raw(lon0, lat0, ref_h);
     let (mss_s_obs, mss_l_obs) = raw_rpc.ground_to_image_raw(obs_lon, obs_lat, obs_h);
 
-    Some(GroundTiePoint {
+    PatchMatchOutcome::Matched(GroundTiePoint {
         ref_lon: lon0,
         ref_lat: lat0,
         ref_h,

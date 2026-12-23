@@ -14,8 +14,9 @@ use crate::accuracy_report::{
 };
 use crate::base_data::BaseDataRegistry;
 use crate::cog_writer::{
-    GeneratedAssetInfo, TiledGeoTiffStaging, describe_asset, export_quicklook_webp_from_pyramid,
-    transcode_staging_to_cog_with_progress, write_stac_item_json,
+    CanglingCogTagInput, GeneratedAssetInfo, TiledGeoTiffStaging, describe_asset,
+    export_quicklook_webp_from_pyramid, transcode_staging_to_cog_with_progress,
+    write_stac_item_json,
 };
 use crate::coregister::{CoregistrationReport, auto_coregister_with_reference};
 use crate::cpu_kernel::{
@@ -219,6 +220,7 @@ where
             .and_then(|r| r.select_best_ref_raster(initial_fp.bbox))
     });
     let mut effective_ref_path: Option<PathBuf> = None;
+    let mut ref_skip_reason: Option<String> = None;
     let coreg_report = if let Some(ref_path) = &effective_ref_candidate {
         on_progress(ProgressEvent {
             event: "progress",
@@ -247,6 +249,7 @@ where
                 info!(
                     scene = %scene.scene_name,
                     applied = report.applied,
+                    model = %report.diagnostics.transform_model,
                     inliers = report.ransac_inliers,
                     rmse_before_m = format!("{:.2}", report.rmse_before_m),
                     rmse_after_m = format!("{:.2}", report.rmse_after_m),
@@ -255,16 +258,38 @@ where
                 Some(report)
             }
             Err(err) if !explicit_ref => {
+                let err_msg = format!("{err:#}");
                 warn!(
                     ref_raster = %ref_path.display(),
-                    error = %format!("{err:#}"),
+                    error = %err_msg,
                     "Auto-discovered reference raster skipped; keeping raw orbital RPC"
                 );
+                effective_ref_path = Some(ref_path.clone());
+                ref_skip_reason = Some(format!(
+                    "自动匹配到的基准参考影像（{}）读取或空间窗口校验未通过（{}），已自动回退保持星载原始 RPC 定位。",
+                    ref_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("ref"),
+                    err_msg
+                ));
                 None
             }
             Err(err) => return Err(err),
         }
     } else {
+        if base_registry
+            .as_ref()
+            .is_some_and(|r| r.has_any_ref_rasters())
+        {
+            ref_skip_reason = Some(
+                "基础数据目录 ref/ 中虽已放置基准参考影像，但其空间覆盖范围与本景包络框重叠不足 5%（如境外或未覆盖海域/边远区），因此未执行基准精配准，保持星载原始 RPC + DEM 正射定位。".to_string(),
+            );
+        } else {
+            ref_skip_reason = Some(
+                "当前环境未配置基准参考正射影像（未传入 --ref-raster 且基础数据目录 ref/ 下无可用基准 DOM），本次仅执行星载原始 RPC + DEM 地形正射校正。".to_string(),
+            );
+        }
         None
     };
     let coregistration_ms = t_coreg.elapsed().as_millis() as u64;
@@ -1096,20 +1121,42 @@ where
         footprint = refined_fp;
     }
 
+    let tag_input = CanglingCogTagInput {
+        scene_id: &scene.scene_name,
+        source_path: Some(&cfg.input_path),
+        meta: &scene.metadata,
+        footprint: &footprint,
+        grid: &grid,
+        target_epsg,
+        dem: &dem,
+        dem_path: effective_dem_path.as_deref(),
+        ref_raster_path: effective_ref_path.as_deref(),
+        coreg: coreg_report.as_ref(),
+        pan_fusion: &pan_fusion,
+        radiometric: &rad_model,
+        compute_backend_used: &compute_backend_used,
+        cog_compression: cfg.cog_compression,
+    };
+
     on_progress(ProgressEvent {
         event: "progress",
         stage: "radiometric_and_gpu_overviews",
         percent: 88.5,
-        message: "正在刷盘同步 16-bit 多光谱暂存缓存".to_string(),
+        message: "正在注入 CANGLING 扩展元数据 TAG 并刷盘 16-bit 多光谱暂存缓存".to_string(),
     });
+    analytic_staging
+        .apply_cangling_tags(&tag_input, true)
+        .context("failed to write CANGLING GeoTIFF tags onto analytic staging dataset")?;
     analytic_staging.flush();
-    if let Some(vs) = visual_staging {
+    if let Some(mut vs) = visual_staging {
         on_progress(ProgressEvent {
             event: "progress",
             stage: "radiometric_and_gpu_overviews",
             percent: 88.8,
-            message: "正在刷盘同步 8-bit 真彩色暂存缓存".to_string(),
+            message: "正在注入 CANGLING 扩展元数据 TAG 并刷盘 8-bit 真彩色暂存缓存".to_string(),
         });
+        vs.apply_cangling_tags(&tag_input, false)
+            .context("failed to write CANGLING GeoTIFF tags onto visual staging dataset")?;
         vs.flush();
     }
 
@@ -1253,6 +1300,7 @@ where
         dem_path: effective_dem_path.as_deref(),
         ref_raster_path: effective_ref_path.as_deref(),
         coregistration: coreg_report.as_ref(),
+        ref_skip_reason: ref_skip_reason.as_deref(),
         pan_sharpen_mode: pan_fusion.mode,
         radiometric_mode: rad_model.mode,
         cog_compression: cfg.cog_compression,
